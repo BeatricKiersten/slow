@@ -1,0 +1,13 @@
+[Unit]
+Description=Check SC 1FORCR Summary API update trigger every ${AUTO_PULL_UPDATE_INTERVAL_MINUTES} minutes
+
+[Timer]
+OnActiveSec=4m
+OnUnitInactiveSec=${AUTO_PULL_UPDATE_INTERVAL_MINUTES}min
+AccuracySec=30s
+Persistent=false
+RandomizedDelaySec=45s
+Unit=sc-1forcr-pull-summary-update.service
+
+[Install]
+WantedBy=timers.target

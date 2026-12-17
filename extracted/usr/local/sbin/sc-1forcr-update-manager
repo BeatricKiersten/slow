@@ -1,0 +1,978 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SNAPSHOT_ROOT="/var/lib/sc-1forcr/update-snapshots"
+SNAPSHOT_KEEP="${SC_UPDATE_SNAPSHOT_KEEP:-5}"
+ENV_FILE="/etc/sc-1forcr.env"
+
+log_update_manager() {
+  printf '[sc-update] %s\n' "$*" >&2
+}
+
+load_update_env() {
+  local line key value
+  [[ -f "${ENV_FILE}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# || "${line}" != *"="* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="$(printf '%s' "${key}" | tr -d '[:space:]')"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "${#value}" -ge 2 ]]; then
+      if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+        value="${value:1:${#value}-2}"
+      elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+        value="${value:1:${#value}-2}"
+      fi
+    fi
+    printf -v "${key}" '%s' "${value}"
+    export "${key}"
+  done < "${ENV_FILE}"
+}
+
+load_update_env
+DB_PATH="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+API_PORT="$(printf '%s' "${API_PORT:-8088}" | tr -cd '0-9')"
+[[ -z "${API_PORT}" ]] && API_PORT="8088"
+
+add_snapshot_path() {
+  local list_file="$1" source_path="$2" relative
+  [[ -e "${source_path}" || -L "${source_path}" ]] || return 0
+  relative="${source_path#/}"
+  [[ -n "${relative}" && "${relative}" != "${source_path}" ]] || return 0
+  printf '%s\0' "${relative}" >> "${list_file}"
+}
+
+prune_snapshots() {
+  local keep index name target root_real target_real
+  keep="$(printf '%s' "${SNAPSHOT_KEEP}" | tr -cd '0-9')"
+  [[ -z "${keep}" || "${keep}" -lt 2 || "${keep}" -gt 20 ]] && keep="5"
+  root_real="$(readlink -f -- "${SNAPSHOT_ROOT}")"
+  index=0
+  while IFS= read -r name; do
+    [[ -n "${name}" ]] || continue
+    index=$((index + 1))
+    [[ "${index}" -le "${keep}" ]] && continue
+    [[ "${name}" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || continue
+    target="${SNAPSHOT_ROOT}/${name}"
+    target_real="$(readlink -f -- "${target}" 2>/dev/null || true)"
+    [[ -n "${target_real}" && "${target_real}" == "${root_real}/"* && "${target_real}" != "${root_real}" ]] || continue
+    rm -rf -- "${target_real}"
+  done < <(find "${SNAPSHOT_ROOT}" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort -r)
+}
+
+create_snapshot() {
+  local reason="${1:-manual}" snapshot_id snapshot_dir list_file current_version runtime_version marker_version path
+  local summary_systemd_present="0" summary_systemd_active="0" summary_systemd_enabled="0" summary_pm2_present="0"
+  local summary_watchdog_active="0" summary_watchdog_enabled="0"
+  local include_db="${SC_UPDATE_SNAPSHOT_INCLUDE_DB:-1}"
+  [[ "${include_db}" == "0" ]] || include_db="1"
+  mkdir -p "${SNAPSHOT_ROOT}"
+  chmod 700 "${SNAPSHOT_ROOT}" >/dev/null 2>&1 || true
+  snapshot_id="$(date -u '+%Y%m%dT%H%M%SZ')-$$"
+  snapshot_dir="${SNAPSHOT_ROOT}/${snapshot_id}"
+  mkdir -m 700 "${snapshot_dir}"
+  list_file="${snapshot_dir}/files.list"
+  : > "${list_file}"
+
+  for path in \
+    /etc/sc-1forcr.env \
+    /etc/sc-1forcr \
+    /etc/sc-1forcr-license \
+    /etc/sc-1forcr-license.lease \
+    /etc/sc-1forcr-license-public.pem \
+    /etc/sc-1forcr-license-required \
+    /etc/sc-1forcr-distribution-id \
+    /etc/sc-1forcr-version \
+    /opt/sc-1forcr \
+    /opt/potato-compat \
+    /root/tunnel-sync/summary-api.js \
+    /root/tunnel-sync/.env \
+    /root/tunnel-sync/package.json \
+    /root/tunnel-sync/package-lock.json \
+    /root/.pm2/dump.pm2 \
+    /usr/local/lib/sc-1forcr \
+    /etc/xray \
+    /usr/local/etc/xray \
+    /etc/zivpn \
+    /root/udp/config.json \
+    /etc/nginx/nginx.conf \
+    /etc/nginx/conf.d \
+    /etc/nginx/sites-available/sc-1forcr \
+    /etc/nginx/sites-available/sc-1forcr.conf \
+    /etc/nginx/sites-enabled/sc-1forcr \
+    /etc/nginx/sites-enabled/sc-1forcr.conf \
+    /etc/haproxy/haproxy.cfg \
+    /etc/systemd/system/sc-1forcr-api.service.d \
+    /etc/systemd/system/sc-1forcr-summary-api.service \
+    /etc/systemd/system/sc-1forcr-summary-api.service.d \
+    /etc/systemd/system/sc-1forcr-summary-watchdog.service \
+    /etc/systemd/system/sc-1forcr-summary-watchdog.timer \
+    /etc/systemd/system/pm2-root.service \
+    /etc/systemd/system/sc-1forcr-sshws.service.d \
+    /etc/systemd/system/dropbear.service.d \
+    /etc/systemd/system/xray.service.d \
+    /etc/systemd/system/zivpn.service.d \
+    /etc/systemd/system/sc-1forcr-udpcustom.service.d \
+    /etc/systemd/system/sc-1forcr-udpgw@.service.d \
+    /usr/local/sbin/menu-sc-1forcr \
+    /usr/local/sbin/update; do
+    add_snapshot_path "${list_file}" "${path}"
+  done
+  while IFS= read -r -d '' path; do
+    case "${path}" in
+      /usr/local/sbin/sc-1forcr-update-manager|/usr/local/sbin/sc-1forcr-pull-update|/usr/local/sbin/sc-1forcr-pull-summary-update|/usr/local/sbin/sc-1forcr-god-update)
+        continue
+        ;;
+    esac
+    add_snapshot_path "${list_file}" "${path}"
+  done < <(find /etc/systemd/system /usr/local/sbin -maxdepth 1 \
+    \( -name 'sc-1forcr-*' -o -name 'zivpn.service' -o -name 'xray.service' \) -print0 2>/dev/null)
+
+  if [[ -s "${list_file}" ]]; then
+    tar --create --gzip --file="${snapshot_dir}/files.tar.gz" --directory=/ \
+      --numeric-owner --acls --xattrs \
+      --exclude='opt/sc-1forcr/menu-sc-1forcr.sh' \
+      --exclude='opt/potato-compat/menu-sc-1forcr.sh' \
+      --null --files-from="${list_file}"
+  else
+    tar --create --gzip --file="${snapshot_dir}/files.tar.gz" --directory=/ --files-from=/dev/null
+  fi
+  rm -f "${list_file}"
+
+  if [[ "${include_db}" == "1" && -f "${DB_PATH}" ]]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      log_update_manager "python3 tidak tersedia; snapshot database dibatalkan."
+      rm -rf -- "${snapshot_dir}"
+      return 1
+    fi
+    python3 - "${DB_PATH}" "${snapshot_dir}/database.sqlite" <<'PY'
+import sqlite3
+import sys
+
+source = sqlite3.connect(sys.argv[1], timeout=30)
+target = sqlite3.connect(sys.argv[2], timeout=30)
+try:
+    source.execute("PRAGMA busy_timeout=30000")
+    with target:
+        source.backup(target)
+    row = target.execute("PRAGMA quick_check").fetchone()
+    if not row or str(row[0]).lower() != "ok":
+        raise RuntimeError("quick_check snapshot database gagal")
+finally:
+    target.close()
+    source.close()
+PY
+    chmod 600 "${snapshot_dir}/database.sqlite"
+  fi
+
+  runtime_version="$(tr -d '[:space:]' </opt/sc-1forcr/VERSION 2>/dev/null || true)"
+  marker_version="$(awk -F= '/^SCRIPT_VERSION=/{print $2; exit}' /etc/sc-1forcr-version 2>/dev/null || true)"
+  if [[ -n "${runtime_version}" ]]; then
+    current_version="${runtime_version}"
+  else
+    current_version="${marker_version}"
+  fi
+  if [[ -n "${runtime_version}" && -n "${marker_version}" && "${runtime_version}" != "${marker_version}" ]]; then
+    log_update_manager "Marker versi tidak sinkron (runtime=${runtime_version}, marker=${marker_version}); snapshot memakai runtime."
+  fi
+  systemctl cat sc-1forcr-summary-api.service >/dev/null 2>&1 && summary_systemd_present="1"
+  systemctl is-active --quiet sc-1forcr-summary-api.service 2>/dev/null && summary_systemd_active="1"
+  systemctl is-enabled --quiet sc-1forcr-summary-api.service 2>/dev/null && summary_systemd_enabled="1"
+  systemctl is-active --quiet sc-1forcr-summary-watchdog.timer 2>/dev/null && summary_watchdog_active="1"
+  systemctl is-enabled --quiet sc-1forcr-summary-watchdog.timer 2>/dev/null && summary_watchdog_enabled="1"
+  if command -v pm2 >/dev/null 2>&1 && [[ -r /root/.pm2/pm2.pid ]]; then
+    local summary_pm2_pid
+    summary_pm2_pid="$(tr -cd '0-9' </root/.pm2/pm2.pid 2>/dev/null || true)"
+    if [[ -n "${summary_pm2_pid}" ]] && kill -0 "${summary_pm2_pid}" >/dev/null 2>&1 && \
+       pm2 describe tunnel-summary >/dev/null 2>&1; then
+      summary_pm2_present="1"
+    fi
+  fi
+  {
+    printf 'SNAPSHOT_ID=%q\n' "${snapshot_id}"
+    printf 'CREATED_AT=%q\n' "$(date -Iseconds 2>/dev/null || date '+%F %T%z')"
+    printf 'REASON=%q\n' "${reason}"
+    printf 'FROM_VERSION=%q\n' "${current_version:-unknown}"
+    printf 'DB_PATH=%q\n' "${DB_PATH}"
+    printf 'DB_SNAPSHOT_INCLUDED=%q\n' "${include_db}"
+    printf 'SUMMARY_RUNTIME_STATE_RECORDED=1\n'
+    printf 'SUMMARY_SYSTEMD_PRESENT=%q\n' "${summary_systemd_present}"
+    printf 'SUMMARY_SYSTEMD_ACTIVE=%q\n' "${summary_systemd_active}"
+    printf 'SUMMARY_SYSTEMD_ENABLED=%q\n' "${summary_systemd_enabled}"
+    printf 'SUMMARY_PM2_PRESENT=%q\n' "${summary_pm2_present}"
+    printf 'SUMMARY_WATCHDOG_ACTIVE=%q\n' "${summary_watchdog_active}"
+    printf 'SUMMARY_WATCHDOG_ENABLED=%q\n' "${summary_watchdog_enabled}"
+  } > "${snapshot_dir}/state.env"
+  chmod 600 "${snapshot_dir}/state.env"
+  (
+    cd "${snapshot_dir}"
+    if [[ -f database.sqlite ]]; then
+      sha256sum files.tar.gz database.sqlite state.env > SHA256SUMS
+    else
+      sha256sum files.tar.gz state.env > SHA256SUMS
+    fi
+  )
+  chmod 600 "${snapshot_dir}/SHA256SUMS"
+  ln -sfn "${snapshot_id}" "${SNAPSHOT_ROOT}/latest"
+  prune_snapshots
+  log_update_manager "Snapshot siap: ${snapshot_dir}"
+  printf '%s\n' "${snapshot_dir}"
+}
+
+resolve_snapshot() {
+  local input="${1:-latest}" root_real target_real
+  mkdir -p "${SNAPSHOT_ROOT}"
+  [[ "${input}" == "latest" ]] && input="${SNAPSHOT_ROOT}/latest"
+  [[ "${input}" != /* ]] && input="${SNAPSHOT_ROOT}/${input}"
+  root_real="$(readlink -f -- "${SNAPSHOT_ROOT}")"
+  target_real="$(readlink -f -- "${input}" 2>/dev/null || true)"
+  [[ -n "${target_real}" && -d "${target_real}" ]] || return 1
+  [[ "${target_real}" == "${root_real}/"* && "${target_real}" != "${root_real}" ]] || return 1
+  [[ -f "${target_real}/state.env" && -f "${target_real}/files.tar.gz" && -f "${target_real}/SHA256SUMS" ]] || return 1
+  printf '%s\n' "${target_real}"
+}
+
+verify_snapshot() {
+  local snapshot_dir
+  snapshot_dir="$(resolve_snapshot "${1:-latest}")" || {
+    log_update_manager "Snapshot tidak valid atau tidak ditemukan."
+    return 1
+  }
+  (cd "${snapshot_dir}" && sha256sum -c --status SHA256SUMS) || {
+    log_update_manager "Checksum snapshot tidak cocok: ${snapshot_dir}"
+    return 1
+  }
+  if tar -tzf "${snapshot_dir}/files.tar.gz" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    log_update_manager "Archive snapshot mengandung path tidak aman."
+    return 1
+  fi
+  printf '%s\n' "${snapshot_dir}"
+}
+
+unit_is_installed() {
+  systemctl cat "$1" >/dev/null 2>&1
+}
+
+service_unit_name() {
+  local name="${1:-}"
+  [[ "${name}" == *.service ]] || name="${name}.service"
+  printf '%s\n' "${name}"
+}
+
+udp_listener_present() {
+  local port="${1:-}"
+  [[ "${port}" =~ ^[0-9]+$ && "${port}" -ge 1 && "${port}" -le 65535 ]] || return 1
+  # Jangan bergantung pada kolom process (-p); pada beberapa iproute/kernel
+  # resolusi process dapat terlambat walau socket UDP sudah listen.
+  ss -H -lun 2>/dev/null | awk -v want="${port}" '
+    {
+      local_addr=$4;
+      sub(/^.*:/, "", local_addr);
+      if (local_addr == want) found=1;
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+tcp_listener_present() {
+  local port="${1:-}"
+  [[ "${port}" =~ ^[0-9]+$ && "${port}" -ge 1 && "${port}" -le 65535 ]] || return 1
+  ss -H -lnt 2>/dev/null | awk -v want="${port}" '
+    {
+      local_addr=$4;
+      sub(/^.*:/, "", local_addr);
+      if (local_addr == want) found=1;
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+timer_substate_ok() {
+  case "${1:-}" in
+    waiting|running|elapsed) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+health_check() {
+  local failures=() unit check_result api_ok attempt backend zivpn_unit udpcustom_unit udp_port udp_ok summary_port summary_ok timer_state configured_udp_port udp_state
+  local auto_backup_enabled
+  local udpgw_ports_raw udpgw_port udpgw_ok
+  local runtime_version runtime_revision strict_xray_monitor xray_port xray_ports_ok xray_config_result xray_capabilities
+  local haproxy_backend_ports_raw haproxy_port haproxy_backends_ok
+  load_update_env
+  DB_PATH="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+  API_PORT="$(printf '%s' "${API_PORT:-8088}" | tr -cd '0-9')"
+  [[ -z "${API_PORT}" ]] && API_PORT="8088"
+
+  if [[ -f "${DB_PATH}" ]]; then
+    check_result="$(python3 - "${DB_PATH}" <<'PY' 2>/dev/null || true
+import sqlite3
+import sys
+conn = sqlite3.connect(sys.argv[1], timeout=15)
+try:
+    row = conn.execute("PRAGMA quick_check").fetchone()
+    print(row[0] if row else "failed")
+finally:
+    conn.close()
+PY
+)"
+    [[ "${check_result}" == "ok" ]] || failures+=("database quick_check")
+  else
+    failures+=("database tidak ditemukan")
+  fi
+
+  if [[ -f /etc/sc-1forcr-license-required ]]; then
+    if [[ ! -x /usr/local/sbin/sc-1forcr-license-guard ]] || \
+       ! /usr/local/sbin/sc-1forcr-license-guard check >/dev/null 2>&1; then
+      failures+=("signed license lease")
+    fi
+    if ! systemctl is-active --quiet sc-1forcr-license-guard.timer; then
+      failures+=("license guard timer tidak aktif")
+    else
+      timer_state="$(systemctl show sc-1forcr-license-guard.timer -p SubState --value 2>/dev/null || true)"
+      timer_substate_ok "${timer_state}" || \
+        failures+=("license guard timer tidak terjadwal (${timer_state:-unknown})")
+    fi
+  fi
+
+  if unit_is_installed sc-1forcr-iplimit.timer; then
+    if ! systemctl is-active --quiet sc-1forcr-iplimit.timer; then
+      failures+=("IP limit timer tidak aktif")
+    else
+      timer_state="$(systemctl show sc-1forcr-iplimit.timer -p SubState --value 2>/dev/null || true)"
+      timer_substate_ok "${timer_state}" || \
+        failures+=("IP limit timer tidak terjadwal (${timer_state:-unknown})")
+    fi
+  fi
+
+  if unit_is_installed sc-1forcr-god-update.timer; then
+    if ! systemctl is-active --quiet sc-1forcr-god-update.timer; then
+      failures+=("God Mode update timer tidak aktif")
+    else
+      timer_state="$(systemctl show sc-1forcr-god-update.timer -p SubState --value 2>/dev/null || true)"
+      timer_substate_ok "${timer_state}" || \
+        failures+=("God Mode update timer tidak terjadwal (${timer_state:-unknown})")
+    fi
+  fi
+
+  auto_backup_enabled="${AUTO_BACKUP_ENABLE:-1}"
+  [[ "${auto_backup_enabled}" == "1" ]] || auto_backup_enabled="0"
+  if [[ "${auto_backup_enabled}" == "1" ]]; then
+    if ! unit_is_installed sc-1forcr-autobackup.timer; then
+      failures+=("auto-backup timer tidak terpasang")
+    else
+      if ! systemctl is-enabled --quiet sc-1forcr-autobackup.timer; then
+        failures+=("auto-backup timer tidak enabled")
+      fi
+      if ! systemctl is-active --quiet sc-1forcr-autobackup.timer; then
+        failures+=("auto-backup timer tidak aktif")
+      else
+        timer_state="$(systemctl show sc-1forcr-autobackup.timer -p SubState --value 2>/dev/null || true)"
+        timer_substate_ok "${timer_state}" || \
+          failures+=("auto-backup timer tidak terjadwal (${timer_state:-unknown})")
+      fi
+    fi
+  elif unit_is_installed sc-1forcr-autobackup.timer; then
+    if systemctl is-active --quiet sc-1forcr-autobackup.timer; then
+      failures+=("auto-backup timer masih aktif padahal dinonaktifkan")
+    fi
+    if systemctl is-enabled --quiet sc-1forcr-autobackup.timer; then
+      failures+=("auto-backup timer masih enabled padahal dinonaktifkan")
+    fi
+  fi
+
+  for unit in sc-1forcr-api.service sc-1forcr-sshws.service sc-1forcr-xray-payload-shim.service nginx.service haproxy.service; do
+    if unit_is_installed "${unit}" && ! systemctl is-active --quiet "${unit}"; then
+      failures+=("${unit} tidak aktif")
+    fi
+  done
+
+  if unit_is_installed xray.service; then
+    if ! systemctl is-active --quiet xray.service; then
+      failures+=("xray.service tidak aktif")
+    else
+      xray_ports_ok="0"
+      for attempt in {1..15}; do
+        xray_ports_ok="1"
+        for xray_port in 10001 10002 10003 11001 11002 11003; do
+          if ! ss -H -lnt 2>/dev/null | awk -v want="${xray_port}" '
+            { address=$4; sub(/^.*:/, "", address); if (address == want) found=1 }
+            END { exit(found ? 0 : 1) }
+          '; then
+            xray_ports_ok="0"
+            break
+          fi
+        done
+        [[ "${xray_ports_ok}" == "1" ]] && break
+        sleep 1
+      done
+      [[ "${xray_ports_ok}" == "1" ]] || failures+=("inbound Xray 10001-10003/11001-11003 tidak lengkap")
+    fi
+
+    strict_xray_monitor="0"
+    runtime_version="$(tr -d '[:space:]' </opt/sc-1forcr/VERSION 2>/dev/null || true)"
+    if [[ "${runtime_version}" =~ ^V\.1FSC\.[0-9]+$ ]]; then
+      runtime_revision="${runtime_version##*.}"
+      (( 10#${runtime_revision} >= 37 )) && strict_xray_monitor="1"
+    fi
+    if [[ "${strict_xray_monitor}" == "1" ]]; then
+      xray_capabilities="$(/usr/local/sbin/sc-1forcr-xray-live capabilities 2>/dev/null || true)"
+      [[ "${xray_capabilities}" == "rows-v3" ]] || failures+=("tracker Xray tidak kompatibel (${xray_capabilities:-unknown})")
+      xray_config_result="$(python3 - /usr/local/etc/xray/config.json <<'PY' 2>/dev/null || true
+import json
+import sys
+
+path = sys.argv[1]
+required_ports = {10001, 10002, 10003, 11001, 11002, 11003}
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        config = json.load(handle)
+except Exception as exc:
+    print(f"config-unreadable:{exc}")
+    raise SystemExit(0)
+
+if (config.get("log") or {}).get("access") != "/var/log/xray/access.log":
+    print("access-log-not-configured")
+    raise SystemExit(0)
+
+inbounds = {
+    int(item.get("port")): item
+    for item in config.get("inbounds", [])
+    if isinstance(item, dict) and str(item.get("port", "")).isdigit()
+}
+missing_ports = sorted(required_ports.difference(inbounds))
+if missing_ports:
+    print("missing-ports:" + ",".join(map(str, missing_ports)))
+    raise SystemExit(0)
+
+for port in sorted(required_ports):
+    clients = ((inbounds[port].get("settings") or {}).get("clients") or [])
+    for client in clients:
+        if not str((client or {}).get("email") or "").strip():
+            print(f"client-email-missing:{port}")
+            raise SystemExit(0)
+
+print("ok")
+PY
+)"
+      [[ "${xray_config_result}" == "ok" ]] || failures+=("config monitor Xray (${xray_config_result:-unknown})")
+    fi
+  fi
+  if [[ -f /etc/systemd/system/sc-1forcr-udpgw@.service ]]; then
+    udpgw_ports_raw="$(printf '%s' "${SSHWS_UDPGW_PORTS:-7300,7200}" | tr -cd '0-9,')"
+    for udpgw_port in $(printf '%s' "${udpgw_ports_raw:-7300,7200}" | tr ',' '\n' | awk '$1>=1 && $1<=65535 && !seen[$1]++ {print $1}'); do
+      udpgw_ok="0"
+      for attempt in 1 2 3 4 5; do
+        if timeout 3 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/${1}"' _ "${udpgw_port}" >/dev/null 2>&1; then
+          udpgw_ok="1"
+          break
+        fi
+        sleep 1
+      done
+      [[ "${udpgw_ok}" == "1" ]] || failures+=("UDPGW port ${udpgw_port} tidak dapat diakses")
+    done
+  fi
+  if command -v nginx >/dev/null 2>&1 && ! nginx -t >/dev/null 2>&1; then
+    failures+=("nginx -t")
+  fi
+  if command -v haproxy >/dev/null 2>&1 && [[ -f /etc/haproxy/haproxy.cfg ]] && \
+    ! haproxy -c -f /etc/haproxy/haproxy.cfg >/dev/null 2>&1; then
+    failures+=("haproxy config")
+  fi
+  if unit_is_installed haproxy.service && systemctl is-active --quiet haproxy.service && \
+     [[ -f /etc/haproxy/haproxy.cfg ]]; then
+    haproxy_backend_ports_raw="$(awk '
+      $1 == "server" && ($2 == "nginx_local" || $2 == "nginx_grpc" || $2 == "sshws_local") {
+        count=split($3, address, ":");
+        port=address[count];
+        if (port ~ /^[0-9]+$/ && !seen[port]++) print port;
+      }
+    ' /etc/haproxy/haproxy.cfg)"
+    if [[ -z "${haproxy_backend_ports_raw}" ]]; then
+      failures+=("target backend HAProxy tidak ditemukan")
+    else
+      haproxy_backends_ok="0"
+      for attempt in {1..15}; do
+        haproxy_backends_ok="1"
+        while IFS= read -r haproxy_port; do
+          [[ -z "${haproxy_port}" ]] && continue
+          if ! tcp_listener_present "${haproxy_port}"; then
+            haproxy_backends_ok="0"
+            break
+          fi
+        done <<< "${haproxy_backend_ports_raw}"
+        [[ "${haproxy_backends_ok}" == "1" ]] && break
+        sleep 1
+      done
+      [[ "${haproxy_backends_ok}" == "1" ]] || \
+        failures+=("backend lokal HAProxy tidak listen ($(echo "${haproxy_backend_ports_raw}" | tr '\n' ',' | sed 's/,$//'))")
+    fi
+  fi
+
+  api_ok="0"
+  if unit_is_installed sc-1forcr-api.service; then
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      if curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${API_PORT}/vps/health" >/dev/null 2>&1; then
+        api_ok="1"
+        break
+      fi
+      sleep 1
+    done
+    [[ "${api_ok}" == "1" ]] || failures+=("API /vps/health")
+  fi
+
+  if unit_is_installed sc-1forcr-summary-api.service; then
+    summary_port="$(awk -F= '$1 == "SUMMARY_PORT" {gsub(/[[:space:]\r]/, "", $2); print $2; exit}' /root/tunnel-sync/.env 2>/dev/null || true)"
+    summary_port="$(printf '%s' "${summary_port:-8789}" | tr -cd '0-9')"
+    [[ -z "${summary_port}" ]] && summary_port="8789"
+    summary_ok="0"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      if systemctl is-active --quiet sc-1forcr-summary-api.service && \
+         curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${summary_port}/health" >/dev/null 2>&1; then
+        summary_ok="1"
+        break
+      fi
+      sleep 1
+    done
+    [[ "${summary_ok}" == "1" ]] || failures+=("Summary API /health")
+  fi
+
+  backend="$(printf '%s' "${ACTIVE_UDP_BACKEND:-zivpn}" | tr '[:upper:]' '[:lower:]')"
+  zivpn_unit="$(service_unit_name "${ZIVPN_SERVICE:-${ZIVPN_SERVICE_NAME:-zivpn}}")"
+  udpcustom_unit="$(service_unit_name "${UDPCUSTOM_SERVICE:-${UDPCUSTOM_SERVICE_NAME:-sc-1forcr-udpcustom}}")"
+  udp_ok="0"
+  if [[ "${backend}" == "udpcustom" || "${backend}" == "udp-custom" || "${backend}" == "udphc" ]]; then
+    udp_port="$(printf '%s' "${UDPCUSTOM_LISTEN_PORT:-5667}" | tr -cd '0-9')"
+    [[ -z "${udp_port}" ]] && udp_port="5667"
+    configured_udp_port="$(jq -r '.listen // empty' /root/udp/config.json 2>/dev/null | sed -E 's/^:([0-9]+)$/\1/' | tr -cd '0-9')"
+    [[ -n "${configured_udp_port}" ]] && udp_port="${configured_udp_port}"
+    for attempt in {1..15}; do
+      if systemctl is-active --quiet "${udpcustom_unit}" && \
+        udp_listener_present "${udp_port}"; then
+        udp_ok="1"
+        break
+      fi
+      sleep 1
+    done
+    if [[ "${udp_ok}" != "1" ]]; then
+      udp_state="$(systemctl is-active "${udpcustom_unit}" 2>/dev/null || true)"
+      failures+=("UDP Custom tidak sehat/listen ${udp_port} (unit=${udp_state:-unknown})")
+    fi
+    if systemctl is-active --quiet "${zivpn_unit}"; then
+      failures+=("konflik UDP: ZIVPN ikut aktif")
+    fi
+  else
+    udp_port="$(printf '%s' "${ZIVPN_LISTEN_PORT:-5667}" | tr -cd '0-9')"
+    [[ -z "${udp_port}" ]] && udp_port="5667"
+    configured_udp_port="$(jq -r '.listen // empty' /etc/zivpn/config.json 2>/dev/null | sed -E 's/^:([0-9]+)$/\1/' | tr -cd '0-9')"
+    [[ -n "${configured_udp_port}" ]] && udp_port="${configured_udp_port}"
+    for attempt in {1..15}; do
+      if systemctl is-active --quiet "${zivpn_unit}" && \
+        udp_listener_present "${udp_port}"; then
+        udp_ok="1"
+        break
+      fi
+      sleep 1
+    done
+    if [[ "${udp_ok}" != "1" ]]; then
+      udp_state="$(systemctl is-active "${zivpn_unit}" 2>/dev/null || true)"
+      failures+=("ZIVPN tidak sehat/listen ${udp_port} (unit=${udp_state:-unknown})")
+    fi
+    if systemctl is-active --quiet "${udpcustom_unit}"; then
+      failures+=("konflik UDP: UDP Custom ikut aktif")
+    fi
+  fi
+
+  if [[ "${#failures[@]}" -gt 0 ]]; then
+    log_update_manager "Health-check gagal: $(IFS=', '; echo "${failures[*]}")"
+    return 1
+  fi
+  log_update_manager "Health-check SC berhasil."
+  return 0
+}
+
+update_udp_unit_active_state() {
+  systemctl show "$1" --property=ActiveState --value 2>/dev/null || true
+}
+
+update_wait_udp_unit_quiescent() {
+  local unit="$1" timeout_seconds="${2:-15}" state consecutive_quiet=0
+  while (( timeout_seconds > 0 )); do
+    state="$(update_udp_unit_active_state "${unit}")"
+    case "${state}" in
+      inactive|failed|not-found|"")
+        consecutive_quiet=$((consecutive_quiet + 1))
+        (( consecutive_quiet >= 2 )) && return 0
+        ;;
+      *) consecutive_quiet=0 ;;
+    esac
+    sleep 1
+    timeout_seconds=$((timeout_seconds - 1))
+  done
+  return 1
+}
+
+update_stop_disable_udp_unit() {
+  local unit="$1" process_name="${2:-}" state
+  systemctl disable "${unit}" >/dev/null 2>&1 || true
+  systemctl stop --no-block "${unit}" >/dev/null 2>&1 || true
+  if ! update_wait_udp_unit_quiescent "${unit}" 15; then
+    systemctl kill --kill-who=all --signal=SIGKILL "${unit}" >/dev/null 2>&1 || true
+    [[ -n "${process_name}" ]] && pkill -KILL -x "${process_name}" >/dev/null 2>&1 || true
+    systemctl stop --no-block "${unit}" >/dev/null 2>&1 || true
+    if ! update_wait_udp_unit_quiescent "${unit}" 10; then
+      state="$(update_udp_unit_active_state "${unit}")"
+      log_update_manager "Gagal menghentikan backend UDP ${unit} saat restore (state=${state:-unknown})."
+      return 1
+    fi
+  fi
+  systemctl reset-failed "${unit}" >/dev/null 2>&1 || true
+}
+
+update_ensure_auto_backup_timer_armed() {
+  local attempt timer_state
+  systemctl enable sc-1forcr-autobackup.timer >/dev/null 2>&1 || {
+    log_update_manager "Gagal enable timer auto-backup saat restore."
+    return 1
+  }
+  systemctl restart sc-1forcr-autobackup.timer >/dev/null 2>&1 || {
+    log_update_manager "Gagal me-restart timer auto-backup saat restore."
+    return 1
+  }
+  for attempt in 1 2 3 4 5; do
+    timer_state="$(systemctl show sc-1forcr-autobackup.timer -p SubState --value 2>/dev/null || true)"
+    if systemctl is-active --quiet sc-1forcr-autobackup.timer && \
+       timer_substate_ok "${timer_state}"; then
+      return 0
+    fi
+    sleep 1
+  done
+  log_update_manager "Timer auto-backup tidak terjadwal setelah restore (state=${timer_state:-unknown})."
+  return 1
+}
+
+restart_after_restore() {
+  local unit backend zivpn_unit udpcustom_unit udpgw_ports_raw udpgw_port
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  for unit in sc-1forcr-api.service sc-1forcr-sshws.service sc-1forcr-xray-payload-shim.service; do
+    unit_is_installed "${unit}" && systemctl restart "${unit}" >/dev/null 2>&1 || true
+  done
+  for unit in xray.service nginx.service haproxy.service; do
+    unit_is_installed "${unit}" && systemctl reload-or-restart "${unit}" >/dev/null 2>&1 || true
+  done
+  load_update_env
+  if unit_is_installed sc-1forcr-autobackup.timer; then
+    if [[ "${AUTO_BACKUP_ENABLE:-1}" == "1" ]]; then
+      update_ensure_auto_backup_timer_armed || return 1
+    else
+      systemctl disable --now sc-1forcr-autobackup.timer >/dev/null 2>&1 || true
+    fi
+  fi
+  udpgw_ports_raw="$(printf '%s' "${SSHWS_UDPGW_PORTS:-7300,7200}" | tr -cd '0-9,')"
+  if [[ -x /usr/local/sbin/sc-1forcr-udpgw-alias ]] && unit_is_installed sc-1forcr-udpgw-alias.service; then
+    systemctl enable --now sc-1forcr-udpgw-alias.service >/dev/null 2>&1 || true
+    /usr/local/sbin/sc-1forcr-udpgw-alias apply-or-fallback >/dev/null 2>&1 || true
+    if unit_is_installed sc-1forcr-udpgw-drain.timer; then
+      systemctl enable --now sc-1forcr-udpgw-drain.timer >/dev/null 2>&1 || true
+    fi
+  else
+    for udpgw_port in $(printf '%s' "${udpgw_ports_raw:-7300,7200}" | tr ',' '\n' | awk '$1>=1 && $1<=65535 && !seen[$1]++ {print $1}'); do
+      systemctl enable "sc-1forcr-udpgw@${udpgw_port}.service" >/dev/null 2>&1 || true
+      systemctl start "sc-1forcr-udpgw@${udpgw_port}.service" >/dev/null 2>&1 || true
+    done
+  fi
+  backend="$(printf '%s' "${ACTIVE_UDP_BACKEND:-zivpn}" | tr '[:upper:]' '[:lower:]')"
+  zivpn_unit="$(service_unit_name "${ZIVPN_SERVICE:-zivpn}")"
+  udpcustom_unit="$(service_unit_name "${UDPCUSTOM_SERVICE:-sc-1forcr-udpcustom}")"
+  if [[ "${backend}" == "udpcustom" || "${backend}" == "udp-custom" || "${backend}" == "udphc" ]]; then
+    update_stop_disable_udp_unit "${zivpn_unit}" "zivpn" || return 1
+    if unit_is_installed "${udpcustom_unit}"; then
+      systemctl enable "${udpcustom_unit}" >/dev/null 2>&1 || true
+      systemctl restart "${udpcustom_unit}" >/dev/null 2>&1 || true
+    fi
+  else
+    update_stop_disable_udp_unit "${udpcustom_unit}" "udp-custom" || return 1
+    if unit_is_installed "${zivpn_unit}"; then
+      systemctl enable "${zivpn_unit}" >/dev/null 2>&1 || true
+      systemctl restart "${zivpn_unit}" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -f /etc/sc-1forcr-license-required ]] && unit_is_installed sc-1forcr-license-guard.timer; then
+    systemctl enable --now sc-1forcr-license-guard.timer >/dev/null 2>&1 || true
+    systemctl restart sc-1forcr-license-guard.timer >/dev/null 2>&1 || true
+    systemctl start sc-1forcr-license-guard.service >/dev/null 2>&1 || true
+  fi
+}
+
+restore_summary_runtime() {
+  local state_recorded="${1:-0}" had_systemd="${2:-0}" systemd_was_active="${3:-0}" systemd_was_enabled="${4:-0}"
+  local had_pm2="${5:-0}" watchdog_was_active="${6:-0}" watchdog_was_enabled="${7:-0}"
+  local summary_port attempt
+  [[ "${state_recorded}" == "1" ]] || return 0
+
+  systemctl stop sc-1forcr-summary-api.service >/dev/null 2>&1 || true
+  if [[ "${had_systemd}" == "1" ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [[ "${systemd_was_enabled}" == "1" ]]; then
+      systemctl enable sc-1forcr-summary-api.service >/dev/null 2>&1 || true
+    else
+      systemctl disable sc-1forcr-summary-api.service >/dev/null 2>&1 || true
+    fi
+    if [[ "${systemd_was_active}" == "1" ]]; then
+      systemctl restart sc-1forcr-summary-api.service >/dev/null 2>&1 || true
+    fi
+    if command -v pm2 >/dev/null 2>&1 && [[ -r /root/.pm2/pm2.pid ]]; then
+      local running_pm2_pid
+      running_pm2_pid="$(tr -cd '0-9' </root/.pm2/pm2.pid 2>/dev/null || true)"
+      if [[ -n "${running_pm2_pid}" ]] && kill -0 "${running_pm2_pid}" >/dev/null 2>&1; then
+        pm2 delete tunnel-summary >/dev/null 2>&1 || true
+        pm2 save --force >/dev/null 2>&1 || true
+      fi
+    fi
+  else
+    systemctl disable --now sc-1forcr-summary-api.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/sc-1forcr-summary-api.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [[ "${had_pm2}" == "1" ]] && command -v pm2 >/dev/null 2>&1; then
+      systemctl enable --now pm2-root.service >/dev/null 2>&1 || true
+      pm2 resurrect >/dev/null 2>&1 || \
+        pm2 start /root/tunnel-sync/summary-api.js --name tunnel-summary --time --max-memory-restart 256M >/dev/null 2>&1 || true
+      pm2 save --force >/dev/null 2>&1 || true
+      summary_port="$(awk -F= '$1 == "SUMMARY_PORT" {gsub(/[[:space:]\r]/, "", $2); print $2; exit}' /root/tunnel-sync/.env 2>/dev/null || true)"
+      summary_port="$(printf '%s' "${summary_port:-8789}" | tr -cd '0-9')"
+      [[ -z "${summary_port}" ]] && summary_port="8789"
+      for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${summary_port}/health" >/dev/null 2>&1 && break
+        sleep 1
+      done
+      if ! curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${summary_port}/health" >/dev/null 2>&1; then
+        log_update_manager "Fallback PM2 Summary API gagal health-check."
+        return 1
+      fi
+    fi
+  fi
+
+  if systemctl cat sc-1forcr-summary-watchdog.timer >/dev/null 2>&1; then
+    if [[ "${watchdog_was_enabled}" == "1" ]]; then
+      systemctl enable sc-1forcr-summary-watchdog.timer >/dev/null 2>&1 || true
+    else
+      systemctl disable sc-1forcr-summary-watchdog.timer >/dev/null 2>&1 || true
+    fi
+    if [[ "${watchdog_was_active}" == "1" ]]; then
+      systemctl restart sc-1forcr-summary-watchdog.timer >/dev/null 2>&1 || true
+    else
+      systemctl stop sc-1forcr-summary-watchdog.timer >/dev/null 2>&1 || true
+    fi
+  fi
+  return 0
+}
+
+rollback_snapshot() {
+  local snapshot_dir pre_snapshot rollback_db db_dir db_tmp snapshot_name snapshot_has_signed_guard snapshot_has_udpgw_refactor snapshot_has_postboot_health snapshot_has_xray_payload_shim restore_version
+  local SUMMARY_RUNTIME_STATE_RECORDED="0" SUMMARY_SYSTEMD_PRESENT="0" SUMMARY_SYSTEMD_ACTIVE="0" SUMMARY_SYSTEMD_ENABLED="0"
+  local SUMMARY_PM2_PRESENT="0" SUMMARY_WATCHDOG_ACTIVE="0" SUMMARY_WATCHDOG_ENABLED="0"
+  snapshot_dir="$(verify_snapshot "${1:-latest}")" || return 1
+  snapshot_name="$(basename "${snapshot_dir}")"
+  log_update_manager "Menyiapkan rollback ke ${snapshot_name}..."
+  pre_snapshot="$(create_snapshot "pre-rollback-to-${snapshot_name}" 2>/dev/null || true)"
+  # shellcheck disable=SC1090
+  source "${snapshot_dir}/state.env"
+
+  # Snapshot sebelum fitur ini harus mematikan shim baru juga; tar tidak
+  # menghapus file yang belum ada saat snapshot dibuat.
+  systemctl stop sc-1forcr-xray-payload-shim.service >/dev/null 2>&1 || true
+  snapshot_has_xray_payload_shim="0"
+  if tar -tzf "${snapshot_dir}/files.tar.gz" 2>/dev/null | \
+     awk '$0=="etc/systemd/system/sc-1forcr-xray-payload-shim.service" {found=1} END{exit found?0:1}'; then
+    snapshot_has_xray_payload_shim="1"
+  fi
+  if [[ "${snapshot_has_xray_payload_shim}" != "1" ]]; then
+    systemctl disable sc-1forcr-xray-payload-shim.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/sc-1forcr-xray-payload-shim.service
+    rm -f "${APP_DIR:-/opt/sc-1forcr}/bin/xray-payload-shim" "${APP_DIR:-/opt/sc-1forcr}/go/xray_payload_shim.go"
+  fi
+
+  snapshot_has_signed_guard="0"
+  if tar -tzf "${snapshot_dir}/files.tar.gz" 2>/dev/null | \
+     awk '$0=="etc/sc-1forcr-license-required" {found=1} END{exit found?0:1}'; then
+    snapshot_has_signed_guard="1"
+  fi
+  if [[ "${snapshot_has_signed_guard}" != "1" ]]; then
+    systemctl disable --now sc-1forcr-license-guard.timer >/dev/null 2>&1 || true
+    rm -f \
+      /etc/sc-1forcr-license.lease \
+    /etc/sc-1forcr-license-public.pem \
+    /etc/sc-1forcr-license-required \
+    /etc/sc-1forcr-distribution-id \
+    /usr/local/sbin/sc-1forcr-license-guard \
+      /usr/local/lib/sc-1forcr/license-guard.js \
+      /etc/systemd/system/sc-1forcr-license-guard.service \
+      /etc/systemd/system/sc-1forcr-license-guard.timer \
+      /etc/systemd/system/sc-1forcr-api.service.d/10-sc-license.conf \
+      /etc/systemd/system/sc-1forcr-sshws.service.d/10-sc-license.conf \
+      /etc/systemd/system/dropbear.service.d/10-sc-license.conf \
+      /etc/systemd/system/xray.service.d/10-sc-license.conf \
+      /etc/systemd/system/zivpn.service.d/10-sc-license.conf \
+      /etc/systemd/system/sc-1forcr-udpcustom.service.d/10-sc-license.conf \
+      /etc/systemd/system/sc-1forcr-udpgw@.service.d/10-sc-license.conf \
+      /var/lib/sc-1forcr/license-guard-state.json >/dev/null 2>&1 || true
+  fi
+
+  snapshot_has_udpgw_refactor="0"
+  if tar -tzf "${snapshot_dir}/files.tar.gz" 2>/dev/null | \
+     awk '$0=="etc/systemd/system/sc-1forcr-udpgw-alias.service" {found=1} END{exit found?0:1}'; then
+    snapshot_has_udpgw_refactor="1"
+  fi
+  if [[ "${snapshot_has_udpgw_refactor}" != "1" ]]; then
+    systemctl disable --now sc-1forcr-udpgw-alias.service sc-1forcr-udpgw-drain.timer >/dev/null 2>&1 || true
+    /usr/local/sbin/sc-1forcr-udpgw-alias clear >/dev/null 2>&1 || true
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+      netfilter-persistent save >/dev/null 2>&1 || true
+    elif command -v iptables-save >/dev/null 2>&1 && [[ -d /etc/iptables ]]; then
+      iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    fi
+    rm -f \
+      /usr/local/sbin/sc-1forcr-udpgw-alias \
+      /usr/local/sbin/sc-1forcr-udpgw-drain \
+      /etc/systemd/system/sc-1forcr-udpgw-alias.service \
+      /etc/systemd/system/sc-1forcr-udpgw-drain.service \
+      /etc/systemd/system/sc-1forcr-udpgw-drain.timer \
+      /etc/systemd/system/sc-1forcr-sshws.service.d/30-udpgw-alias.conf >/dev/null 2>&1 || true
+  fi
+
+  snapshot_has_postboot_health="0"
+  if tar -tzf "${snapshot_dir}/files.tar.gz" 2>/dev/null | \
+     awk '$0=="etc/systemd/system/sc-1forcr-postboot-health.timer" {found=1} END{exit found?0:1}'; then
+    snapshot_has_postboot_health="1"
+  fi
+  if [[ "${snapshot_has_postboot_health}" != "1" ]]; then
+    systemctl disable --now sc-1forcr-postboot-health.timer >/dev/null 2>&1 || true
+    systemctl stop sc-1forcr-postboot-health.service >/dev/null 2>&1 || true
+    rm -f \
+      /usr/local/sbin/sc-1forcr-postboot-health \
+      /etc/systemd/system/sc-1forcr-postboot-health.service \
+      /etc/systemd/system/sc-1forcr-postboot-health.timer >/dev/null 2>&1 || true
+  fi
+
+  systemctl stop sc-1forcr-license-guard.timer sc-1forcr-license-guard.service >/dev/null 2>&1 || true
+  systemctl stop sc-1forcr-api.service sc-1forcr-sshws.service >/dev/null 2>&1 || true
+  if [[ "${SUMMARY_RUNTIME_STATE_RECORDED:-0}" == "1" ]]; then
+    systemctl stop sc-1forcr-summary-api.service sc-1forcr-summary-watchdog.timer >/dev/null 2>&1 || true
+    if [[ "${SUMMARY_SYSTEMD_PRESENT:-0}" != "1" ]]; then
+      rm -f /etc/systemd/system/sc-1forcr-summary-api.service
+    fi
+  fi
+  tar --extract --gzip --file="${snapshot_dir}/files.tar.gz" --directory=/ \
+    --numeric-owner --acls --xattrs \
+    --exclude='usr/local/sbin/sc-1forcr-update-manager' \
+    --exclude='usr/local/sbin/sc-1forcr-pull-update' \
+    --exclude='usr/local/sbin/sc-1forcr-pull-summary-update' \
+    --exclude='usr/local/sbin/sc-1forcr-god-update' \
+    --exclude='opt/sc-1forcr/menu-sc-1forcr.sh' \
+    --exclude='opt/potato-compat/menu-sc-1forcr.sh'
+
+  # Snapshot lama belum selalu memasukkan /etc/sc-1forcr-version. Pulihkan
+  # kedua marker dari state.env agar rollback tidak melaporkan versi update
+  # baru padahal helper/runtime sudah kembali ke versi lama.
+  restore_version="${FROM_VERSION:-}"
+  if [[ "${restore_version}" =~ ^[A-Za-z0-9._-]+$ && "${restore_version}" != "unknown" ]]; then
+    mkdir -p /etc /opt/sc-1forcr
+    printf 'SCRIPT_VERSION=%s\n' "${restore_version}" > /etc/sc-1forcr-version
+    printf '%s\n' "${restore_version}" > /opt/sc-1forcr/VERSION
+    chmod 644 /etc/sc-1forcr-version /opt/sc-1forcr/VERSION
+  fi
+
+  rollback_db="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+  if [[ -f "${snapshot_dir}/database.sqlite" ]]; then
+    db_dir="$(dirname "${rollback_db}")"
+    mkdir -p "${db_dir}"
+    db_tmp="$(mktemp "${db_dir}/.sc1forcr-rollback.XXXXXX")"
+    install -m 600 "${snapshot_dir}/database.sqlite" "${db_tmp}"
+    mv -f "${db_tmp}" "${rollback_db}"
+    rm -f "${rollback_db}-wal" "${rollback_db}-shm" >/dev/null 2>&1 || true
+  fi
+  chmod 600 /etc/sc-1forcr.env "${rollback_db}" >/dev/null 2>&1 || true
+  restart_after_restore
+  restore_summary_runtime \
+    "${SUMMARY_RUNTIME_STATE_RECORDED:-0}" \
+    "${SUMMARY_SYSTEMD_PRESENT:-0}" \
+    "${SUMMARY_SYSTEMD_ACTIVE:-0}" \
+    "${SUMMARY_SYSTEMD_ENABLED:-0}" \
+    "${SUMMARY_PM2_PRESENT:-0}" \
+    "${SUMMARY_WATCHDOG_ACTIVE:-0}" \
+    "${SUMMARY_WATCHDOG_ENABLED:-0}"
+  ln -sfn "${snapshot_name}" "${SNAPSHOT_ROOT}/latest"
+  ln -sfn "${snapshot_name}" "${SNAPSHOT_ROOT}/latest-rollback"
+  {
+    printf 'ROLLED_BACK_AT=%q\n' "$(date -Iseconds 2>/dev/null || date '+%F %T%z')"
+    printf 'PRE_ROLLBACK_SNAPSHOT=%q\n' "${pre_snapshot:-}"
+  } > "${snapshot_dir}/rollback.env"
+  chmod 600 "${snapshot_dir}/rollback.env"
+  if ! health_check; then
+    log_update_manager "Rollback selesai tetapi health-check masih gagal. Periksa service secara manual."
+    return 1
+  fi
+  log_update_manager "Rollback berhasil: ${snapshot_dir}"
+}
+
+commit_snapshot() {
+  local snapshot_dir version
+  snapshot_dir="$(verify_snapshot "${1:-latest}")" || return 1
+  version="${2:-unknown}"
+  {
+    printf 'COMMITTED_AT=%q\n' "$(date -Iseconds 2>/dev/null || date '+%F %T%z')"
+    printf 'TO_VERSION=%q\n' "${version}"
+  } > "${snapshot_dir}/committed.env"
+  chmod 600 "${snapshot_dir}/committed.env"
+  ln -sfn "$(basename "${snapshot_dir}")" "${SNAPSHOT_ROOT}/latest-success"
+}
+
+list_snapshots() {
+  local dir state reason created version status
+  printf '%-24s %-10s %-20s %s\n' 'SNAPSHOT' 'STATUS' 'FROM' 'REASON'
+  while IFS= read -r dir; do
+    [[ -f "${dir}/state.env" ]] || continue
+    reason='-'; created='-'; version='-'; status='ready'
+    # shellcheck disable=SC1090
+    source "${dir}/state.env"
+    reason="${REASON:-${reason}}"
+    version="${FROM_VERSION:-${version}}"
+    [[ -f "${dir}/committed.env" ]] && status='success'
+    [[ -f "${dir}/rollback.env" ]] && status='rollback'
+    printf '%-24s %-10s %-20s %s\n' "$(basename "${dir}")" "${status}" "${version}" "${reason}"
+  done < <(find "${SNAPSHOT_ROOT}" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null | sort -r)
+}
+
+case "${1:-}" in
+  snapshot)
+    shift
+    create_snapshot "${*:-manual}"
+    ;;
+  verify)
+    verify_snapshot "${2:-latest}"
+    ;;
+  rollback)
+    rollback_snapshot "${2:-latest}"
+    ;;
+  health)
+    health_check
+    ;;
+  commit)
+    commit_snapshot "${2:-latest}" "${3:-unknown}"
+    ;;
+  list)
+    list_snapshots
+    ;;
+  latest)
+    resolve_snapshot latest
+    ;;
+  *)
+    echo "Usage: sc-1forcr-update-manager {snapshot [reason]|verify [snapshot]|rollback [snapshot]|health|commit <snapshot> [version]|list|latest}"
+    exit 1
+    ;;
+esac

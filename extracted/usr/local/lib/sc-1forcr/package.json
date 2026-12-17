@@ -1,0 +1,12 @@
+{
+  "name": "sc-1forcr-api",
+  "version": "1.0.0",
+  "private": true,
+  "main": "api.js",
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "sqlite3": "^5.1.7",
+    "ws": "^8.18.1"
+  }
+}

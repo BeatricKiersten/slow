@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/bin/node /usr/local/lib/sc-1forcr/license-guard.js "$@"

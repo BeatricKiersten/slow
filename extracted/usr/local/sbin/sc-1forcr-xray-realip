@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NGINX_CONF="/etc/nginx/sites-available/sc-1forcr.conf"
+HAPROXY_CONF="/etc/haproxy/haproxy.cfg"
+XRAY_CONF="/usr/local/etc/xray/config.json"
+SC_ENV="/etc/sc-1forcr.env"
+APP_ENV="/opt/sc-1forcr/.env"
+BACKUP_ROOT="/var/lib/sc-1forcr/xray-realip-backups"
+LATEST_FILE="${BACKUP_ROOT}/LATEST"
+
+die() { echo "[xray-realip] ERROR: $*" >&2; exit 1; }
+log_realip() { echo "[xray-realip] $*"; }
+
+require_root() {
+  [[ "$(id -u)" -eq 0 ]] || die "jalankan sebagai root"
+}
+
+set_env_value() {
+  local file="$1" key="$2" value="$3" tmp
+  mkdir -p "$(dirname "${file}")"
+  [[ -f "${file}" ]] || : > "${file}"
+  tmp="$(mktemp "$(dirname "${file}")/.xray-realip-env.XXXXXX")"
+  awk -F= -v key="${key}" -v value="${value}" '
+    BEGIN { done=0 }
+    $1==key { if (!done) print key "=" value; done=1; next }
+    { print }
+    END { if (!done) print key "=" value }
+  ' "${file}" > "${tmp}"
+  chmod --reference="${file}" "${tmp}" 2>/dev/null || chmod 600 "${tmp}"
+  chown --reference="${file}" "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${file}"
+}
+
+create_backup() {
+  local reason="${1:-manual}" stamp dir
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  dir="${BACKUP_ROOT}/${stamp}"
+  mkdir -p "${dir}"
+  [[ -f "${NGINX_CONF}" ]] && cp -a "${NGINX_CONF}" "${dir}/nginx.conf"
+  [[ -f "${HAPROXY_CONF}" ]] && cp -a "${HAPROXY_CONF}" "${dir}/haproxy.cfg"
+  [[ -f "${XRAY_CONF}" ]] && cp -a "${XRAY_CONF}" "${dir}/xray-config.json"
+  [[ -f "${SC_ENV}" ]] && cp -a "${SC_ENV}" "${dir}/sc.env"
+  [[ -f "${APP_ENV}" ]] && cp -a "${APP_ENV}" "${dir}/app.env"
+  printf 'reason=%s\ncreated_at=%s\n' "${reason}" "$(date -u +%FT%TZ)" > "${dir}/meta"
+  printf '%s\n' "${dir}" > "${LATEST_FILE}"
+  chmod 700 "${dir}"
+  printf '%s\n' "${dir}"
+}
+
+xray_test_config() {
+  local bin=""
+  for candidate in /usr/local/bin/xray /usr/bin/xray "$(command -v xray 2>/dev/null || true)"; do
+    if [[ -n "${candidate}" && -x "${candidate}" ]]; then bin="${candidate}"; break; fi
+  done
+  [[ -n "${bin}" ]] || return 1
+  "${bin}" run -test -config "${XRAY_CONF}" >/dev/null 2>&1 || \
+    "${bin}" -test -config "${XRAY_CONF}" >/dev/null 2>&1
+}
+
+validate_all() {
+  nginx -t >/dev/null 2>&1 || return 1
+  haproxy -c -f "${HAPROXY_CONF}" >/dev/null 2>&1 || return 1
+  jq -e . "${XRAY_CONF}" >/dev/null 2>&1 || return 1
+  xray_test_config || return 1
+}
+
+reload_stack() {
+  systemctl reload nginx >/dev/null 2>&1 || return 1
+  systemctl reload haproxy >/dev/null 2>&1 || systemctl restart haproxy >/dev/null 2>&1 || return 1
+  systemctl restart xray >/dev/null 2>&1 || return 1
+  systemctl try-restart sc-1forcr-api >/dev/null 2>&1 || true
+  systemctl is-active --quiet nginx haproxy xray
+}
+
+restore_backup() {
+  local dir="$1" resolved
+  [[ -n "${dir}" && -d "${dir}" ]] || die "backup tidak ditemukan: ${dir:-kosong}"
+  resolved="$(realpath -e "${dir}")"
+  case "${resolved}" in
+    "$(realpath -m "${BACKUP_ROOT}")"/*) ;;
+    *) die "path backup di luar ${BACKUP_ROOT}" ;;
+  esac
+  [[ -f "${resolved}/nginx.conf" ]] && cp -a "${resolved}/nginx.conf" "${NGINX_CONF}"
+  [[ -f "${resolved}/haproxy.cfg" ]] && cp -a "${resolved}/haproxy.cfg" "${HAPROXY_CONF}"
+  [[ -f "${resolved}/xray-config.json" ]] && cp -a "${resolved}/xray-config.json" "${XRAY_CONF}"
+  [[ -f "${resolved}/sc.env" ]] && cp -a "${resolved}/sc.env" "${SC_ENV}"
+  [[ -f "${resolved}/app.env" ]] && cp -a "${resolved}/app.env" "${APP_ENV}"
+  validate_all || die "config backup tidak valid; service tidak direload"
+  reload_stack || die "config kembali tetapi reload service belum sehat"
+  log_realip "Rollback berhasil: ${resolved}"
+}
+
+patch_nginx_realip() {
+  local tmp have_map have_ws have_grpc
+  have_map=0; have_ws=0; have_grpc=0
+  grep -q 'map[[:space:]]\+\$sc_sshws_real_ip[[:space:]]\+\$sc_xray_real_ip' "${NGINX_CONF}" && have_map=1 || true
+  grep -q 'listen[[:space:]]\+127\.0\.0\.1:8083[[:space:]].*proxy_protocol' "${NGINX_CONF}" && have_ws=1 || true
+  grep -q 'listen[[:space:]]\+127\.0\.0\.1:8082[[:space:]].*proxy_protocol' "${NGINX_CONF}" && have_grpc=1 || true
+  tmp="$(mktemp "$(dirname "${NGINX_CONF}")/.sc-xray-realip-nginx.XXXXXX")"
+  awk -v have_map="${have_map}" -v have_ws="${have_ws}" -v have_grpc="${have_grpc}" '
+    function print_map() {
+      print "map $sc_sshws_real_ip $sc_xray_real_ip {";
+      print "    default $sc_sshws_real_ip;";
+      print "}";
+      print "";
+    }
+    # Semua location yang diteruskan ke Xray: ws, grpc, httpupgrade (/up*),
+    # XHTTP (/xhvless), dan /yourbug. Location yang terlewat tidak mendapat
+    # header IP asli, padahal inbound-nya sudah mempercayai header itu.
+    function is_xray_location(line) {
+      return line ~ /^[[:space:]]*location[[:space:]]+\/(up)?(vmess|vless|trojan)(-grpc)?([[:space:]]|\{)/ ||
+        line ~ /^[[:space:]]*location[[:space:]]+\/xhvless([[:space:]]|\{)/ ||
+        line ~ /^[[:space:]]*location[[:space:]]+\/yourbug(\/(vless|trojan))?([[:space:]]|\{)/;
+    }
+    function brace_delta(line, work, opens, closes) {
+      work=line; opens=gsub(/\{/, "", work);
+      work=line; closes=gsub(/\}/, "", work);
+      return opens-closes;
+    }
+    {
+      # Buang dua map Xray lama yang mempercayai CF-Connecting-IP tanpa
+      # memverifikasi bahwa peer memang berasal dari jaringan Cloudflare.
+      if (!skip_old_map && ($0 ~ /^map[[:space:]]+\$proxy_protocol_addr[[:space:]]+\$sc_xray_client_ip[[:space:]]*\{/ ||
+                            $0 ~ /^map[[:space:]]+\$http_cf_connecting_ip[[:space:]]+\$sc_xray_real_ip[[:space:]]*\{/)) {
+        skip_old_map=1;
+        next;
+      }
+      if (skip_old_map) {
+        if ($0 ~ /^}[[:space:]]*$/) skip_old_map=0;
+        next;
+      }
+      if ($0 ~ /^[[:space:]]*location[[:space:]]+/) {
+        in_xray_location=is_xray_location($0);
+        location_depth=0;
+      }
+      if (in_xray_location && $0 ~ /^[[:space:]]*(proxy_set_header|grpc_set_header)[[:space:]]+X-Forwarded-For[[:space:]]+/) {
+        next;
+      }
+      if (in_xray_location && $0 ~ /^[[:space:]]*(proxy_set_header|grpc_set_header)[[:space:]]+X-SC-Real-IP-Proxy[[:space:]]+/) {
+        next;
+      }
+      if (!have_map && !map_added && $0 ~ /^server[[:space:]]*\{/) { print_map(); map_added=1; }
+      print;
+      if (!have_ws && !ws_added && $0 ~ /^[[:space:]]*listen[[:space:]]+80[[:space:]]*;/) {
+        print "    listen 127.0.0.1:8083 proxy_protocol;"; ws_added=1;
+      }
+      if (!have_grpc && !grpc_added && $0 ~ /^[[:space:]]*listen[[:space:]]+127\.0\.0\.1:8081([[:space:]]|;)/) {
+        print "    listen 127.0.0.1:8082 proxy_protocol http2;"; grpc_added=1;
+      }
+      if (in_xray_location && $0 ~ /^[[:space:]]*proxy_set_header[[:space:]]+Host[[:space:]]+/) {
+        print "        proxy_set_header X-Forwarded-For $sc_xray_real_ip;";
+        print "        proxy_set_header X-SC-Real-IP-Proxy \"1\";";
+      }
+      if (in_xray_location && $0 ~ /^[[:space:]]*grpc_set_header[[:space:]]+Host[[:space:]]+/) {
+        print "        grpc_set_header X-Forwarded-For $sc_xray_real_ip;";
+        print "        grpc_set_header X-SC-Real-IP-Proxy \"1\";";
+      }
+      if (in_xray_location) {
+        location_depth+=brace_delta($0);
+        if (location_depth<=0) { in_xray_location=0; location_depth=0; }
+      }
+    }
+  ' "${NGINX_CONF}" > "${tmp}"
+  chmod --reference="${NGINX_CONF}" "${tmp}" 2>/dev/null || chmod 644 "${tmp}"
+  chown --reference="${NGINX_CONF}" "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${NGINX_CONF}"
+}
+
+patch_haproxy_mode() {
+  local mode="$1" tmp
+  tmp="$(mktemp "$(dirname "${HAPROXY_CONF}")/.sc-xray-realip-haproxy.XXXXXX")"
+  awk -v mode="${mode}" '
+    $1=="server" && $2=="nginx_local" {
+      print "    server nginx_local 127.0.0.1:8083 check inter 2s fall 3 rise 2 send-proxy-v2";
+      next;
+    }
+    $1=="server" && $2=="nginx_grpc" {
+      if (mode=="enable") print "    server nginx_grpc 127.0.0.1:8082 check inter 2s fall 3 rise 2 send-proxy-v2";
+      else print "    server nginx_grpc 127.0.0.1:8081 check inter 2s fall 3 rise 2";
+      next;
+    }
+    { print }
+  ' "${HAPROXY_CONF}" > "${tmp}"
+  chmod --reference="${HAPROXY_CONF}" "${tmp}" 2>/dev/null || chmod 644 "${tmp}"
+  chown --reference="${HAPROXY_CONF}" "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${HAPROXY_CONF}"
+}
+
+patch_xray_mode() {
+  local mode="$1" tmp filter
+  tmp="$(mktemp "$(dirname "${XRAY_CONF}")/.sc-xray-realip-xray.XXXXXX")"
+  if [[ "${mode}" == "enable" ]]; then
+    filter='.inbounds |= map(if ((.streamSettings.network // "") == "ws") or ((.streamSettings.network // "") == "grpc") or ((.streamSettings.network // "") == "httpupgrade") or ((.streamSettings.network // "") == "xhttp") then .streamSettings.sockopt = ((.streamSettings.sockopt // {}) + {"trustedXForwardedFor":["X-SC-Real-IP-Proxy"]}) else . end)'
+  else
+    filter='.inbounds |= map(if ((.streamSettings.network // "") == "ws") or ((.streamSettings.network // "") == "grpc") or ((.streamSettings.network // "") == "httpupgrade") or ((.streamSettings.network // "") == "xhttp") then del(.streamSettings.sockopt.trustedXForwardedFor) else . end)'
+  fi
+  jq "${filter}" "${XRAY_CONF}" > "${tmp}"
+  chmod --reference="${XRAY_CONF}" "${tmp}" 2>/dev/null || chmod 644 "${tmp}"
+  chown --reference="${XRAY_CONF}" "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${XRAY_CONF}"
+}
+
+apply_mode() {
+  local mode="$1" backup
+  require_root
+  command -v jq >/dev/null 2>&1 || die "jq tidak tersedia"
+  command -v nginx >/dev/null 2>&1 || die "nginx tidak tersedia"
+  command -v haproxy >/dev/null 2>&1 || die "haproxy tidak tersedia"
+  [[ -f "${NGINX_CONF}" && -f "${HAPROXY_CONF}" && -f "${XRAY_CONF}" ]] || die "config Nginx/HAProxy/Xray belum lengkap"
+
+  backup="$(create_backup "xray-realip-${mode}")"
+  log_realip "Backup: ${backup}"
+  if [[ "${mode}" == "enable" ]]; then
+    for port in 8083 8082; do
+      if ss -H -lntp 2>/dev/null | awk -v p=":${port}" '$4 ~ (p "$") && $0 !~ /nginx/ { found=1 } END { exit(found ? 0 : 1) }'; then
+        restore_backup "${backup}" >/dev/null 2>&1 || true
+        die "port internal ${port} sedang dipakai proses lain"
+      fi
+    done
+    patch_nginx_realip
+  fi
+  patch_haproxy_mode "${mode}"
+  patch_xray_mode "${mode}"
+
+  if ! validate_all; then
+    restore_backup "${backup}" >/dev/null 2>&1 || true
+    die "validasi config gagal; otomatis dikembalikan ke backup"
+  fi
+  set_env_value "${SC_ENV}" XRAY_REAL_IP_ENABLE "$([[ "${mode}" == "enable" ]] && echo 1 || echo 0)"
+  set_env_value "${APP_ENV}" XRAY_REAL_IP_ENABLE "$([[ "${mode}" == "enable" ]] && echo 1 || echo 0)"
+  if ! reload_stack; then
+    restore_backup "${backup}" >/dev/null 2>&1 || true
+    die "reload service gagal; rollback otomatis sudah dicoba"
+  fi
+  rm -f /run/sc-1forcr/xray-live.* >/dev/null 2>&1 || true
+  log_realip "Mode ${mode} berhasil diterapkan. Xray direstart satu kali agar sesi reconnect dengan IP asli."
+}
+
+show_status() {
+  local env_mode="0" route="legacy" trusted="no" cf_trust="no" ws_listener="no" grpc_listener="no"
+  if [[ -f "${SC_ENV}" ]]; then
+    env_mode="$(awk -F= '$1=="XRAY_REAL_IP_ENABLE" {v=$2} END {print v+0}' "${SC_ENV}")"
+  fi
+  grep -q 'server nginx_local 127\.0\.0\.1:8083 .*send-proxy' "${HAPROXY_CONF}" 2>/dev/null && route="proxy-ip" || true
+  [[ "${env_mode}" == "1" && "${route}" == "proxy-ip" ]] && route="real-ip"
+  jq -e '.inbounds[]? | select(((.streamSettings.network // "") == "ws") or ((.streamSettings.network // "") == "grpc") or ((.streamSettings.network // "") == "httpupgrade") or ((.streamSettings.network // "") == "xhttp")) | select((.streamSettings.sockopt.trustedXForwardedFor // []) | index("X-SC-Real-IP-Proxy"))' "${XRAY_CONF}" >/dev/null 2>&1 && trusted="yes" || true
+  grep -q 'sc-1forcr-trusted-realip-v2' "${NGINX_CONF}" 2>/dev/null && cf_trust="cloudflare-only" || true
+  ss -H -lnt 2>/dev/null | awk '$4 ~ /:8083$/ {ok=1} END {exit(ok?0:1)}' && ws_listener="yes" || true
+  ss -H -lnt 2>/dev/null | awk '$4 ~ /:8082$/ {ok=1} END {exit(ok?0:1)}' && grpc_listener="yes" || true
+  echo "XRAY_REAL_IP_ENABLE=${env_mode}"
+  echo "haproxy_route=${route}"
+  echo "xray_trusted_header=${trusted}"
+  echo "nginx_cf_header_trust=${cf_trust}"
+  echo "nginx_proxy_listener_8083=${ws_listener}"
+  echo "nginx_grpc_listener_8082=${grpc_listener}"
+  echo "nginx=$(systemctl is-active nginx 2>/dev/null || true) haproxy=$(systemctl is-active haproxy 2>/dev/null || true) xray=$(systemctl is-active xray 2>/dev/null || true)"
+}
+
+case "${1:-status}" in
+  enable) apply_mode enable ;;
+  disable) apply_mode disable ;;
+  status) show_status ;;
+  test)
+    validate_all || die "validasi config gagal"
+    show_status
+    if [[ -x /usr/local/sbin/sc-1forcr-xray-live ]]; then
+      echo "--- akun/IP terbaru ---"
+      /usr/local/sbin/sc-1forcr-xray-live rows-v2 2>/dev/null || true
+    fi
+    ;;
+  rollback)
+    require_root
+    target="${2:-}"
+    if [[ -z "${target}" && -f "${LATEST_FILE}" ]]; then target="$(head -n1 "${LATEST_FILE}")"; fi
+    restore_backup "${target}"
+    ;;
+  *)
+    echo "Usage: sc-1forcr-xray-realip {enable|disable|status|test|rollback [backup-dir]}"
+    exit 1
+    ;;
+esac

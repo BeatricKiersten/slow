@@ -1,0 +1,14 @@
+[Unit]
+Description=SC 1FORCR UDP Custom Core
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/udp
+ExecStart=/root/udp/udp-custom server
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run SC 1FORCR auto backup every ${AUTO_BACKUP_INTERVAL_MINUTES} minutes
+
+[Timer]
+OnActiveSec=${backup_initial_delay_sec}s
+OnUnitInactiveSec=${AUTO_BACKUP_INTERVAL_MINUTES}min
+AccuracySec=1s
+Persistent=false
+RandomizedDelaySec=30s
+Unit=sc-1forcr-autobackup.service
+
+[Install]
+WantedBy=timers.target

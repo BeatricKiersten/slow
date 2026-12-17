@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# sc-1forcr-extra-ports {apply|status|clear}
+#
+# - apply  : pasang/rapikan aturan REDIRECT sesuai EXTRA_TLS_PORTS dan
+#            EXTRA_NTLS_PORTS. Dipanggil install/update, menu, dan tiap siklus
+#            watchdog. Aturan hanya ditulis ulang kalau berbeda.
+# - status : cetak hasil apply terakhir (port aktif dan port yang dilewati).
+# - clear  : lepas semua aturan (dipakai uninstall).
+#
+# Port yang sedang dipakai program lain di alamat publik dilewati, supaya
+# panel atau web milik pemilik VPS tidak ikut terambil. Listener 127.0.0.1
+# (misalnya mux SSH-WS di 127.0.0.1:2082) tidak bentrok, karena REDIRECT di
+# PREROUTING hanya berlaku untuk paket yang datang dari luar.
+set -uo pipefail
+
+ENV_FILE="${SC_ENV_FILE:-/etc/sc-1forcr.env}"
+CHAIN="SC1FORCR_PORTS"
+STATE_FILE="${EXTRA_PORTS_STATE_FILE:-/var/lib/sc-1forcr/extra-ports.state}"
+LOCK_FILE="${EXTRA_PORTS_LOCK_FILE:-/run/sc-1forcr-extra-ports.lock}"
+DEFAULT_TLS="8443,2053,2083,2087,2096"
+DEFAULT_NTLS="8080,8880,2052,2082,2086,2095"
+
+if [[ -f "${ENV_FILE}" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}" >/dev/null 2>&1 || true
+  set +a
+fi
+
+# "off"/"0"/"none" = mati; kosong = daftar bawaan.
+port_list() {
+  local raw="$1" fallback="$2" p out="" seen=","
+  case "$(echo "${raw}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+    off|0|none|no|false) return 0 ;;
+    "") raw="${fallback}" ;;
+  esac
+  for p in $(echo "${raw}" | tr ',;' '  '); do
+    p="$(echo "${p}" | tr -cd '0-9')"
+    [[ -n "${p}" ]] || continue
+    p=$((10#${p}))
+    (( p >= 1 && p <= 65535 )) || continue
+    [[ "${seen}" == *",${p},"* ]] && continue
+    seen+="${p},"
+    out+="${out:+ }${p}"
+  done
+  printf '%s' "${out}"
+}
+
+# Port publik milik SC sendiri dan port sshd tidak pernah dialihkan.
+reserved_ports() {
+  printf '%s\n' 22 80 443 "${DROPBEAR_PORT:-109}" "${DROPBEAR_ALT_PORT:-143}" 109 143
+  awk '$1 ~ /^LISTEN/ && /"sshd"/ { a=$4; sub(/.*:/, "", a); print a }' <<< "${LISTEN_DUMP}"
+}
+
+# Listener publik per port -> "port nama_proses". Loopback dilewati.
+public_listeners() {
+  awk '
+    $1 !~ /^LISTEN/ { next }
+    {
+      addr=$4; port=addr; sub(/.*:/, "", port);
+      host=substr(addr, 1, length(addr) - length(port) - 1);
+      gsub(/^\[|\]$/, "", host); sub(/%.*/, "", host);
+      if (host ~ /^127\./ || host == "::1" || host == "::ffff:127.0.0.1") next;
+      name="-";
+      if (match($0, /\(\("[^"]+"/)) name=substr($0, RSTART + 3, RLENGTH - 4);
+      print port, name;
+    }' <<< "${LISTEN_DUMP}"
+}
+
+# Ada listener IPv6 (atau dual-stack) di port target? Dipakai untuk memutuskan
+# apakah aturan ip6tables berguna (HAProxy 443 saat ini hanya IPv4).
+has_v6_listener() {
+  local target="$1"
+  awk -v t="${target}" '
+    $1 ~ /^LISTEN/ { a=$4; p=a; sub(/.*:/, "", p); if (p == t && (a ~ /^\[/ || a ~ /^\*:/)) f=1 }
+    END { exit !f }' <<< "${LISTEN_DUMP}"
+}
+
+desired_pairs() {
+  local kind ports p target name
+  local -A reserved=() busy=() taken=()
+  for p in $(reserved_ports); do [[ "${p}" =~ ^[0-9]+$ ]] && reserved["${p}"]=1; done
+  while read -r p name; do
+    [[ "${p}" =~ ^[0-9]+$ ]] || continue
+    [[ -n "${busy[${p}]:-}" ]] || busy["${p}"]="${name}"
+  done < <(public_listeners)
+  ACTIVE_TLS=""; ACTIVE_NTLS=""; SKIPPED=""; PAIRS=""
+  for kind in tls ntls; do
+    if [[ "${kind}" == "tls" ]]; then
+      ports="$(port_list "${EXTRA_TLS_PORTS:-}" "${DEFAULT_TLS}")"; target=443
+    else
+      ports="$(port_list "${EXTRA_NTLS_PORTS:-}" "${DEFAULT_NTLS}")"; target=80
+    fi
+    for p in ${ports}; do
+      if [[ -n "${reserved[${p}]:-}" ]]; then
+        SKIPPED+="${SKIPPED:+,}${p}:port-sc"; continue
+      fi
+      if [[ -n "${taken[${p}]:-}" ]]; then
+        SKIPPED+="${SKIPPED:+,}${p}:ganda"; continue
+      fi
+      if [[ -n "${busy[${p}]:-}" ]]; then
+        SKIPPED+="${SKIPPED:+,}${p}:${busy[${p}]}"; continue
+      fi
+      taken["${p}"]=1
+      PAIRS+="${p}>${target} "
+      if [[ "${kind}" == "tls" ]]; then ACTIVE_TLS+="${ACTIVE_TLS:+,}${p}"; else ACTIVE_NTLS+="${ACTIVE_NTLS:+,}${p}"; fi
+    done
+  done
+}
+
+# Pasangan "port>target" yang terpasang di chain, urut sama dengan input.
+current_pairs() {
+  local tool="$1"
+  "${tool}" -w 10 -t nat -S "${CHAIN}" 2>/dev/null | awk '
+    $1 == "-A" {
+      d=""; t="";
+      for (i = 1; i <= NF; i++) {
+        if ($i == "--dport") d=$(i + 1);
+        if ($i == "--to-ports") t=$(i + 1);
+      }
+      if (d != "" && t != "") printf "%s>%s ", d, t;
+    }'
+}
+
+remove_jumps() {
+  local tool="$1"
+  while "${tool}" -w 10 -t nat -D PREROUTING -p tcp -m addrtype --dst-type LOCAL -j "${CHAIN}" >/dev/null 2>&1; do :; done
+  while "${tool}" -w 10 -t nat -D PREROUTING -p tcp -j "${CHAIN}" >/dev/null 2>&1; do :; done
+}
+
+clear_tool() {
+  local tool="$1"
+  command -v "${tool}" >/dev/null 2>&1 || return 0
+  remove_jumps "${tool}"
+  "${tool}" -w 10 -t nat -F "${CHAIN}" >/dev/null 2>&1 || true
+  "${tool}" -w 10 -t nat -X "${CHAIN}" >/dev/null 2>&1 || true
+}
+
+# Hanya paket yang tujuannya alamat VPS ini (dst-type LOCAL) yang dialihkan.
+# Trafik yang diteruskan VPS (docker, VPN milik pemilik) ke port yang sama di
+# server lain tidak boleh ikut berbelok ke HAProxy/nginx.
+ensure_jump() {
+  local tool="$1"
+  if "${tool}" -w 10 -t nat -C PREROUTING -p tcp -m addrtype --dst-type LOCAL -j "${CHAIN}" >/dev/null 2>&1; then
+    return 1
+  fi
+  if "${tool}" -w 10 -t nat -I PREROUTING 1 -p tcp -m addrtype --dst-type LOCAL -j "${CHAIN}" >/dev/null 2>&1; then
+    while "${tool}" -w 10 -t nat -D PREROUTING -p tcp -j "${CHAIN}" >/dev/null 2>&1; do :; done
+    return 0
+  fi
+  # Modul addrtype tidak ada: alihkan tanpa filter tujuan.
+  if "${tool}" -w 10 -t nat -C PREROUTING -p tcp -j "${CHAIN}" >/dev/null 2>&1; then
+    return 1
+  fi
+  "${tool}" -w 10 -t nat -I PREROUTING 1 -p tcp -j "${CHAIN}" >/dev/null 2>&1 || true
+  return 0
+}
+
+# Kembalikan 0 kalau ada perubahan.
+apply_tool() {
+  local tool="$1" pairs="$2" pair changed=1
+  command -v "${tool}" >/dev/null 2>&1 || return 1
+  "${tool}" -w 10 -t nat -S PREROUTING >/dev/null 2>&1 || return 1
+  if [[ -z "${pairs// /}" ]]; then
+    if "${tool}" -w 10 -t nat -S "${CHAIN}" >/dev/null 2>&1; then
+      clear_tool "${tool}"
+      return 0
+    fi
+    return 1
+  fi
+  "${tool}" -w 10 -t nat -S "${CHAIN}" >/dev/null 2>&1 || "${tool}" -w 10 -t nat -N "${CHAIN}" >/dev/null 2>&1 || true
+  if [[ "$(current_pairs "${tool}")" != "${pairs}" ]]; then
+    "${tool}" -w 10 -t nat -F "${CHAIN}" >/dev/null 2>&1 || return 1
+    for pair in ${pairs}; do
+      "${tool}" -w 10 -t nat -A "${CHAIN}" -p tcp --dport "${pair%%>*}" -j REDIRECT --to-ports "${pair##*>}" >/dev/null 2>&1 || true
+    done
+    changed=0
+  fi
+  if ensure_jump "${tool}"; then changed=0; fi
+  return "${changed}"
+}
+
+write_state() {
+  local tmp body
+  body="TLS_ACTIVE=${ACTIVE_TLS}
+NTLS_ACTIVE=${ACTIVE_NTLS}
+SKIPPED=${SKIPPED}
+IPV6_TARGETS=${V6_TARGETS}"
+  if [[ -f "${STATE_FILE}" && "$(cat "${STATE_FILE}" 2>/dev/null)" == "${body}" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "${STATE_FILE}")" >/dev/null 2>&1 || true
+  tmp="${STATE_FILE}.tmp.$$"
+  printf '%s\n' "${body}" > "${tmp}" && chmod 644 "${tmp}" && mv -f "${tmp}" "${STATE_FILE}"
+}
+
+persist_rules() {
+  if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_apply() {
+  local changed=1 v6_pairs="" pair target
+  if ! command -v iptables >/dev/null 2>&1; then
+    echo "iptables tidak tersedia."
+    return 1
+  fi
+  LISTEN_DUMP="$(ss -Htlnp 2>/dev/null || true)"
+  desired_pairs
+  if apply_tool iptables "${PAIRS}"; then changed=0; fi
+  # IPv6 hanya untuk target yang memang listen di IPv6 (nginx [::]:80 kalau
+  # VPS punya IPv6; HAProxy 443 saat ini IPv4 saja).
+  V6_TARGETS=""
+  for target in 443 80; do
+    has_v6_listener "${target}" || continue
+    V6_TARGETS+="${V6_TARGETS:+,}${target}"
+    for pair in ${PAIRS}; do
+      if [[ "${pair##*>}" == "${target}" ]]; then v6_pairs+="${pair} "; fi
+    done
+  done
+  if apply_tool ip6tables "${v6_pairs}"; then changed=0; fi
+  write_state
+  if (( changed == 0 )); then persist_rules; fi
+  return 0
+}
+
+cmd_status() {
+  local key value
+  if [[ ! -f "${STATE_FILE}" ]]; then
+    echo "Belum pernah diterapkan."
+    return 0
+  fi
+  while IFS='=' read -r key value; do
+    case "${key}" in
+      TLS_ACTIVE) echo "TLS tambahan  : ${value:--}" ;;
+      NTLS_ACTIVE) echo "NTLS tambahan : ${value:--}" ;;
+      SKIPPED) echo "Dilewati      : ${value:--}" ;;
+    esac
+  done < "${STATE_FILE}"
+}
+
+{ exec 9>"${LOCK_FILE}"; } 2>/dev/null || true
+if command -v flock >/dev/null 2>&1; then
+  flock -w 20 9 >/dev/null 2>&1 || { echo "Port tambahan sedang diproses."; exit 1; }
+fi
+
+case "${1:-status}" in
+  apply) cmd_apply ;;
+  status) cmd_status ;;
+  clear)
+    clear_tool iptables
+    clear_tool ip6tables
+    rm -f "${STATE_FILE}" >/dev/null 2>&1 || true
+    persist_rules
+    ;;
+  *)
+    echo "Usage: sc-1forcr-extra-ports {apply|status|clear}"
+    exit 1
+    ;;
+esac

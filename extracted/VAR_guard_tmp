@@ -1,0 +1,536 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
+const { execFileSync } = require('child_process');
+
+function parseEnvFile(file) {
+  const out = {};
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    for (const lineRaw of raw.split(/\r?\n/)) {
+      const line = String(lineRaw || '').trim();
+      if (!line || line.startsWith('#')) continue;
+      const index = line.indexOf('=');
+      if (index <= 0) continue;
+      const key = line.slice(0, index).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      let value = line.slice(index + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        value = value.slice(1, -1);
+      }
+      out[key] = value;
+    }
+  } catch (_) {}
+  return out;
+}
+
+const fileEnv = {
+  // File kompatibilitas lama memiliki prioritas terendah. Konfigurasi modern
+  // /opt/sc dan /etc tidak boleh tertimpa token lama dari potato-compat.
+  ...parseEnvFile('/opt/potato-compat/.env'),
+  ...parseEnvFile('/opt/sc-1forcr/.env'),
+  ...parseEnvFile('/etc/sc-1forcr.env')
+};
+const env = { ...fileEnv, ...process.env };
+const LEASE_FILE = String(env.LICENSE_LEASE_FILE || '/etc/sc-1forcr-license.lease').trim();
+const PUBLIC_KEY_FILE = String(env.LICENSE_PUBLIC_KEY_FILE || '/etc/sc-1forcr-license-public.pem').trim();
+const REQUIRED_MARKER = String(env.LICENSE_REQUIRED_MARKER || '/etc/sc-1forcr-license-required').trim();
+const LEGACY_STATE_FILE = '/etc/sc-1forcr-license';
+const LOCK_FILE = '/etc/sc-1forcr-access.lock';
+const GUARD_STATE_FILE = String(env.LICENSE_GUARD_STATE_FILE || '/var/lib/sc-1forcr/license-guard-state.json').trim();
+const MACHINE_ID_FILE = String(env.LICENSE_MACHINE_ID_FILE || '/etc/machine-id').trim();
+const SC_ENV_FILE = String(env.SC_ENV_FILE || '/etc/sc-1forcr.env').trim();
+const API_URLS = Array.from(new Set(
+  `${String(env.LICENSE_API_URLS || '')},${String(env.LICENSE_API_URL || '')}`
+    .split(/[\s,]+/)
+    .map((value) => value.trim())
+    .filter((value) => /^https?:\/\/[^\s]+$/i.test(value))
+));
+const API_URL = API_URLS[0] || '';
+const SERVER_KEY = String(env.SC_UPDATE_KEY || env.API_AUTH_TOKEN || env.AUTH_TOKEN || '').trim();
+const LEGACY_BEARER = String(env.LICENSE_API_TOKEN || '').trim();
+const LICENSE_KEY = String(env.LICENSE_KEY || '').trim();
+const SCRIPT_VERSION = String(env.SCRIPT_VERSION || '').trim();
+const REFRESH_MINUTES = Math.min(1440, Math.max(5, Number(env.LICENSE_LEASE_REFRESH_MINUTES || 15) || 15));
+const CLOCK_SKEW_SECONDS = 300;
+
+function sha256Hex(input) {
+  return crypto.createHash('sha256').update(String(input || ''), 'utf8').digest('hex');
+}
+
+function machineId() {
+  try {
+    return String(fs.readFileSync(MACHINE_ID_FILE, 'utf8') || '').trim().toLowerCase();
+  } catch (_) {
+    return '';
+  }
+}
+
+function publicKeyFingerprint(pem) {
+  const key = crypto.createPublicKey(pem);
+  const der = key.export({ type: 'spki', format: 'der' });
+  return crypto.createHash('sha256').update(der).digest('hex');
+}
+
+function atomicWrite(file, content, mode = 0o600) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(5).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, mode); } catch (_) {}
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+  }
+}
+
+function normalizeSignedEndpointUrls(values, expectedPath) {
+  const output = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    try {
+      const target = new URL(String(value || '').trim());
+      if (!['http:', 'https:'].includes(target.protocol)) continue;
+      if (target.username || target.password || !target.hostname) continue;
+      if (target.pathname !== expectedPath || target.search || target.hash) continue;
+      const normalized = `${target.origin}${expectedPath}`;
+      if (!output.includes(normalized)) output.push(normalized);
+    } catch (_) {}
+  }
+  return output.slice(0, 20);
+}
+
+function updateEnvFileValues(file, values) {
+  const entries = new Map(Object.entries(values || {})
+    .filter(([key, value]) => /^[A-Z][A-Z0-9_]*$/.test(key) && String(value || '').trim())
+    .map(([key, value]) => [key, String(value).replace(/[\r\n]/g, '').trim()]));
+  if (!entries.size) return false;
+  let source = '';
+  let mode = 0o600;
+  try {
+    source = String(fs.readFileSync(file, 'utf8') || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    mode = fs.statSync(file).mode & 0o777;
+  } catch (_) {}
+  const output = [];
+  const written = new Set();
+  for (const line of source.split('\n')) {
+    const match = line.match(/^([A-Z][A-Z0-9_]*)=/);
+    const key = match?.[1] || '';
+    if (!entries.has(key)) {
+      output.push(line);
+      continue;
+    }
+    if (!written.has(key)) {
+      output.push(`${key}=${entries.get(key)}`);
+      written.add(key);
+    }
+  }
+  for (const [key, value] of entries) {
+    if (!written.has(key)) output.push(`${key}=${value}`);
+  }
+  while (output.length > 0 && output[output.length - 1] === '') output.pop();
+  const nextContent = `${output.join('\n')}\n`;
+  const currentContent = source.replace(/\n*$/, '\n');
+  if (nextContent === currentContent) return false;
+  atomicWrite(file, nextContent, mode || 0o600);
+  return true;
+}
+
+function persistSignedEndpointConfig(payload) {
+  const licenseUrls = normalizeSignedEndpointUrls(payload?.license_api_urls, '/sc1forcr/license/activate');
+  if (!licenseUrls.length) return false;
+  const updateUrls = normalizeSignedEndpointUrls(payload?.update_script_urls, '/sc1forcr/payload/scripts/setup-autoscript-compat.sh');
+  const summaryUrls = normalizeSignedEndpointUrls(payload?.summary_api_urls, '/sc1forcr/payload/scripts/setup-summary-api.sh');
+  const values = {
+    LICENSE_API_URL: licenseUrls[0],
+    LICENSE_API_URLS: licenseUrls.join(',')
+  };
+  if (updateUrls.length) {
+    values.UPDATE_SCRIPT_URL = updateUrls[0];
+    values.UPDATE_SCRIPT_URLS = updateUrls.join(',');
+  }
+  if (summaryUrls.length) {
+    values.SUMMARY_API_SETUP_URL = summaryUrls[0];
+    values.SUMMARY_API_SETUP_URLS = summaryUrls.join(',');
+  }
+  return updateEnvFileValues(SC_ENV_FILE, values);
+}
+
+function loadPublicKey() {
+  const pem = String(fs.readFileSync(PUBLIC_KEY_FILE, 'utf8') || '');
+  if (!pem.includes('BEGIN PUBLIC KEY')) throw new Error('public-key-missing');
+  return { pem, key: crypto.createPublicKey(pem), fingerprint: publicKeyFingerprint(pem) };
+}
+
+function inspectSignedToken(token, expectedAudience = 'sc1forcr-runtime') {
+  const raw = String(token || '').trim();
+  const parts = raw.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { allowed: false, signatureValid: false, reason: 'lease-format-invalid', payload: null };
+  }
+  try {
+    const publicKey = loadPublicKey();
+    const signature = Buffer.from(parts[1], 'base64url');
+    const signatureValid = crypto.verify(null, Buffer.from(parts[0], 'ascii'), publicKey.key, signature);
+    if (!signatureValid) return { allowed: false, signatureValid: false, reason: 'lease-signature-invalid', payload: null };
+    const payload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (Number(payload?.v || 0) !== 1 || payload?.iss !== 'sc1forcr-license-api' || payload?.aud !== expectedAudience) {
+      return { allowed: false, signatureValid: true, reason: 'lease-claims-invalid', payload };
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const issuedAt = Number(payload.issued_at || 0);
+    if (!issuedAt || issuedAt > now + CLOCK_SKEW_SECONDS) {
+      return { allowed: false, signatureValid: true, reason: 'clock-or-issued-at-invalid', payload };
+    }
+    const expectedKeyId = SERVER_KEY ? sha256Hex(SERVER_KEY).slice(0, 32) : '';
+    if (!expectedKeyId) {
+      return { allowed: false, signatureValid: true, reason: 'server-key-missing', payload };
+    }
+    if (String(payload.key_id || '') !== expectedKeyId) {
+      return { allowed: false, signatureValid: true, reason: 'lease-key-mismatch', payload };
+    }
+    const currentMachineHash = machineId() ? sha256Hex(machineId()) : '';
+    if (expectedAudience === 'sc1forcr-runtime') {
+      if (!currentMachineHash) {
+        return { allowed: false, signatureValid: true, reason: 'machine-id-missing', payload };
+      }
+      if (String(payload.machine_id_hash || '') !== currentMachineHash) {
+        return { allowed: false, signatureValid: true, reason: 'lease-machine-mismatch', payload };
+      }
+    }
+    if (expectedAudience === 'sc1forcr-update') {
+      const validUntil = Number(payload.valid_until || 0);
+      if (!validUntil || now > validUntil) {
+        return { allowed: false, signatureValid: true, reason: 'manifest-expired', payload };
+      }
+      return { allowed: true, signatureValid: true, reason: 'manifest-valid', payload, publicKeyFingerprint: publicKey.fingerprint };
+    }
+
+    const status = String(payload.status || '').trim().toLowerCase();
+    if (status !== 'active') {
+      const detail = String(payload.reason || '').toLowerCase().replace(/[^a-z0-9._-]/g, '-').slice(0, 60);
+      return { allowed: false, signatureValid: true, reason: `license-${status || 'denied'}${detail ? `:${detail}` : ''}`, payload };
+    }
+    const registrationExpiresAt = Number(payload.registration_expires_at || 0);
+    if (registrationExpiresAt > 0 && now >= registrationExpiresAt) {
+      return { allowed: false, signatureValid: true, reason: 'registration-expired', payload };
+    }
+    const graceUntil = Number(payload.grace_until || 0);
+    if (!graceUntil || now > graceUntil) {
+      return { allowed: false, signatureValid: true, reason: 'lease-grace-expired', payload };
+    }
+    const leaseUntil = Number(payload.lease_until || 0);
+    const refreshAfter = Number(payload.refresh_after || 0);
+    return {
+      allowed: true,
+      signatureValid: true,
+      reason: now <= leaseUntil ? 'lease-fresh' : 'lease-offline-grace',
+      mode: now <= leaseUntil ? 'fresh' : 'grace',
+      refreshDue: !refreshAfter || now >= refreshAfter,
+      payload,
+      publicKeyFingerprint: publicKey.fingerprint
+    };
+  } catch (error) {
+    return { allowed: false, signatureValid: false, reason: `lease-verify-error:${error.message}`, payload: null };
+  }
+}
+
+function readLeaseToken() {
+  try { return String(fs.readFileSync(LEASE_FILE, 'utf8') || '').trim(); } catch (_) { return ''; }
+}
+
+function checkLocalLease() {
+  return inspectSignedToken(readLeaseToken(), 'sc1forcr-runtime');
+}
+
+function installPinnedPublicKey(publicKeyB64, expectedFingerprint) {
+  const decoded = Buffer.from(String(publicKeyB64 || ''), 'base64').toString('utf8');
+  if (!decoded.includes('BEGIN PUBLIC KEY')) throw new Error('server-public-key-invalid');
+  const incomingFingerprint = publicKeyFingerprint(decoded);
+  if (expectedFingerprint && incomingFingerprint !== String(expectedFingerprint).trim().toLowerCase()) {
+    throw new Error('server-public-key-fingerprint-mismatch');
+  }
+  if (fs.existsSync(PUBLIC_KEY_FILE)) {
+    const existing = loadPublicKey();
+    if (existing.fingerprint !== incomingFingerprint && String(env.LICENSE_ALLOW_SIGNING_KEY_ROTATION || '0') !== '1') {
+      throw new Error('pinned-public-key-changed');
+    }
+  }
+  atomicWrite(PUBLIC_KEY_FILE, decoded.endsWith('\n') ? decoded : `${decoded}\n`, 0o644);
+  return incomingFingerprint;
+}
+
+function requestJson(urlText, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(urlText);
+    const payload = Buffer.from(JSON.stringify(body || {}), 'utf8');
+    const transport = target.protocol === 'https:' ? https : http;
+    const req = transport.request({
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || undefined,
+      family: 4,
+      method: 'POST',
+      path: `${target.pathname}${target.search}`,
+      timeout: 15000,
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'Content-Length': String(payload.length),
+        ...headers
+      }
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          req.destroy(new Error('license-response-too-large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        try {
+          resolve({ statusCode: Number(res.statusCode || 0), body: JSON.parse(text) });
+        } catch (_) {
+          reject(new Error(`license-response-invalid-json:${res.statusCode || 0}`));
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('license-request-timeout')));
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+function writeLegacyState(result, responseBody = {}) {
+  const p = result?.payload || {};
+  const status = String(p.status || responseBody.status || (result.allowed ? 'active' : 'rejected')).replace(/[\r\n=]/g, '').slice(0, 60);
+  const reason = String(p.reason || responseBody.message || result.reason || '-').replace(/[\r\n=]/g, ' ').slice(0, 300);
+  const boundIp = String(p.bound_ip || responseBody.bound_ip || responseBody.ip || '-').replace(/[\r\n=]/g, '').slice(0, 80);
+  const expiresAt = Number(p.registration_expires_at || 0);
+  const clientName = String(responseBody.client_name || boundIp).replace(/[\r\n=]/g, ' ').slice(0, 160);
+  atomicWrite(LEGACY_STATE_FILE, [
+    `LICENSE_STATUS=${status}`,
+    `LICENSE_MESSAGE=${reason}`,
+    `LICENSE_BOUND_IP=${boundIp}`,
+    `LICENSE_EXPIRES_AT=${expiresAt || 0}`,
+    'LICENSE_DISTRIBUTION=BOT 1FORCR NEXUS',
+    `LICENSE_CLIENT_NAME=${clientName}`,
+    `LICENSE_KEY_HASH=${sha256Hex(LICENSE_KEY)}`,
+    `LICENSE_CHECK_AT=${new Date().toISOString()}`,
+    ''
+  ].join('\n'), 0o600);
+}
+
+// Jawaban license API tanpa lease. 401/403 berarti server menolak VPS ini
+// (misalnya key VPS tidak dikenal di bot), bukan gangguan jaringan.
+function licenseHttpError(statusCode, body) {
+  const status = Number(statusCode || 0);
+  const message = String(body?.message || '').trim();
+  let code = String(body?.code || '').trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,60}$/.test(code)) {
+    if (/source ip mismatch/i.test(message)) code = 'source-ip-mismatch';
+    else if (status === 401) code = 'server-key-unknown';
+    else code = `http-${status}`;
+  }
+  const rejected = status === 401 || status === 403;
+  const error = new Error(`${rejected ? 'api-rejected' : 'api-error'}:${code}`);
+  error.licenseRejected = rejected;
+  return error;
+}
+
+async function refreshLease({ force = false } = {}) {
+  const current = checkLocalLease();
+  if (!force && current.allowed && !current.refreshDue) return { ...current, refreshed: false };
+  if (!API_URL || !SERVER_KEY) {
+    return current.allowed ? { ...current, refreshed: false, refreshError: 'license-endpoint-or-key-missing' }
+      : { ...current, reason: 'license-endpoint-or-key-missing' };
+  }
+  const headers = { 'X-SC-Key': SERVER_KEY };
+  if (LEGACY_BEARER) headers.Authorization = `Bearer ${LEGACY_BEARER}`;
+  let lastError = new Error('license-endpoint-unreachable');
+  let rejection = null;
+  for (const apiUrl of API_URLS) {
+    try {
+      const response = await requestJson(apiUrl, {
+        license_key: LICENSE_KEY,
+        machine_id: machineId(),
+        script_version: SCRIPT_VERSION
+      }, headers);
+      const body = response.body || {};
+      if (body.license_public_key_b64) {
+        installPinnedPublicKey(body.license_public_key_b64, body.license_key_fingerprint);
+      }
+      const token = String(body.license_lease || '').trim();
+      if (!token) {
+        const error = licenseHttpError(response.statusCode, body);
+        if (error.licenseRejected) rejection = error;
+        throw error;
+      }
+      const inspected = inspectSignedToken(token, 'sc1forcr-runtime');
+      if (!inspected.signatureValid) throw new Error(inspected.reason || 'signed-lease-invalid');
+      atomicWrite(LEASE_FILE, `${token}\n`, 0o600);
+      let endpointsUpdated = false;
+      if (inspected.allowed) {
+        try { endpointsUpdated = persistSignedEndpointConfig(inspected.payload); } catch (_) {}
+      }
+      writeLegacyState(inspected, body);
+      return { ...inspected, refreshed: true, endpointsUpdated, httpStatus: response.statusCode, endpoint: apiUrl };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  const cause = rejection || lastError;
+  const fallback = checkLocalLease();
+  if (fallback.allowed) return { ...fallback, refreshed: false, refreshError: cause.message };
+  // Lease lama yang habis atau hilang hanya akibat; penyebabnya penolakan
+  // license API atau gagal refresh. Itu yang dicatat di lock supaya admin tahu
+  // langkah pulihnya. Vonis bertanda tangan (expired/blocked) tetap dipakai.
+  const signedVerdict = /^(license-|registration-expired$)/.test(String(fallback.reason || ''));
+  let reason = `refresh-failed:${cause.message}`;
+  if (rejection) reason = rejection.message;
+  else if (signedVerdict) reason = fallback.reason;
+  return { ...fallback, allowed: false, refreshed: false, reason, leaseReason: fallback.reason || '', refreshError: cause.message };
+}
+
+function readLockManagedByGuard() {
+  try {
+    return /(^|\n)managed_by=license-guard(\n|$)/.test(fs.readFileSync(LOCK_FILE, 'utf8'));
+  } catch (_) { return false; }
+}
+
+function runSystemctl(args) {
+  try {
+    execFileSync('/bin/systemctl', args, { stdio: 'ignore', timeout: 30000 });
+    return true;
+  } catch (_) { return false; }
+}
+
+function configuredUdpgwUnits(allConfigured = false) {
+  const ports = String(env.SSHWS_UDPGW_PORTS || '7300,7200')
+    .split(',')
+    .map((value) => String(value || '').trim())
+    .filter((value) => /^[0-9]{1,5}$/.test(value))
+    .filter((value, index, values) => values.indexOf(value) === index);
+  const safePorts = ports.length > 0 ? ports : ['7300', '7200'];
+  const singleProcess = /^(1|true|yes|on)$/i.test(String(env.SSHWS_UDPGW_SINGLE_PROCESS || '1').trim());
+  const selected = singleProcess && !allConfigured ? safePorts.slice(0, 1) : safePorts;
+  return selected.map((port) => `sc-1forcr-udpgw@${port}.service`);
+}
+
+function configuredUdpgwAliasUnits(singleOnly = false) {
+  if (!fs.existsSync('/etc/systemd/system/sc-1forcr-udpgw-alias.service')) return [];
+  const singleProcess = /^(1|true|yes|on)$/i.test(String(env.SSHWS_UDPGW_SINGLE_PROCESS || '1').trim());
+  if (singleOnly && !singleProcess) return [];
+  return ['sc-1forcr-udpgw-alias.service'];
+}
+
+function managedUnits() {
+  return [
+    'sc-1forcr-sshws.service',
+    'dropbear.service',
+    'xray.service',
+    'zivpn.service',
+    'sc-1forcr-udpcustom.service',
+    ...configuredUdpgwUnits(true),
+    ...configuredUdpgwAliasUnits(false)
+  ];
+}
+
+function enforceResult(result) {
+  if (!result.allowed) {
+    const reason = String(result.reason || 'license-denied').replace(/[^a-zA-Z0-9._:-]/g, '-').slice(0, 120);
+    atomicWrite(LOCK_FILE, `blocked=1\nreason=${reason}\nmanaged_by=license-guard\nat=${Math.floor(Date.now() / 1000)}\n`, 0o600);
+    runSystemctl(['stop', ...managedUnits()]);
+    return result;
+  }
+  if (readLockManagedByGuard()) {
+    try { fs.unlinkSync(LOCK_FILE); } catch (_) {}
+    const backend = String(env.ACTIVE_UDP_BACKEND || 'zivpn').trim().toLowerCase();
+    const udpUnit = ['udpcustom', 'udp-custom', 'udphc'].includes(backend)
+      ? 'sc-1forcr-udpcustom.service'
+      : 'zivpn.service';
+    runSystemctl(['start', 'xray.service', 'dropbear.service', 'sc-1forcr-api.service', 'sc-1forcr-sshws.service', udpUnit,
+      ...configuredUdpgwUnits(false), ...configuredUdpgwAliasUnits(true)]);
+  }
+  return result;
+}
+
+function saveGuardState(result) {
+  const payload = result?.payload || {};
+  const safe = {
+    checked_at: Math.floor(Date.now() / 1000),
+    allowed: result?.allowed === true,
+    reason: String(result?.reason || ''),
+    mode: String(result?.mode || ''),
+    refreshed: result?.refreshed === true,
+    refresh_error: String(result?.refreshError || ''),
+    lease_reason: String(result?.leaseReason || ''),
+    bound_ip: String(payload.bound_ip || ''),
+    issued_at: Number(payload.issued_at || 0),
+    lease_until: Number(payload.lease_until || 0),
+    grace_until: Number(payload.grace_until || 0),
+    registration_expires_at: Number(payload.registration_expires_at || 0)
+  };
+  try { atomicWrite(GUARD_STATE_FILE, `${JSON.stringify(safe, null, 2)}\n`, 0o600); } catch (_) {}
+}
+
+function verifyUpdateFile(file, token) {
+  const inspected = inspectSignedToken(token, 'sc1forcr-update');
+  if (!inspected.allowed) return inspected;
+  const payload = inspected.payload || {};
+  const data = fs.readFileSync(file);
+  const actualHash = crypto.createHash('sha256').update(data).digest('hex');
+  if (actualHash !== String(payload.sha256 || '').toLowerCase()) {
+    return { ...inspected, allowed: false, reason: 'update-sha256-mismatch' };
+  }
+  if (Number(payload.size || 0) !== data.length) {
+    return { ...inspected, allowed: false, reason: 'update-size-mismatch' };
+  }
+  return inspected;
+}
+
+async function main() {
+  const command = String(process.argv[2] || 'status').trim().toLowerCase();
+  let result;
+  if (command === 'check') {
+    result = checkLocalLease();
+  } else if (command === 'refresh' || command === 'refresh-enforce') {
+    result = await refreshLease({ force: process.argv.includes('--force') });
+    if (command === 'refresh-enforce') enforceResult(result);
+  } else if (command === 'verify-update') {
+    result = verifyUpdateFile(String(process.argv[3] || ''), String(process.argv[4] || ''));
+  } else if (command === 'status') {
+    result = checkLocalLease();
+  } else {
+    throw new Error('usage: sc-1forcr-license-guard {check|refresh [--force]|refresh-enforce [--force]|status|verify-update <file> <manifest>}');
+  }
+  saveGuardState(result);
+  const jsonMode = process.argv.includes('--json');
+  if (jsonMode) {
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  } else {
+    process.stdout.write(`[sc-license] ${result.allowed ? 'OK' : 'DENY'}: ${result.reason || '-'}${result.mode ? ` (${result.mode})` : ''}\n`);
+  }
+  process.exit(result.allowed ? 0 : 1);
+}
+
+module.exports = { checkLocalLease, inspectSignedToken, verifyUpdateFile, persistSignedEndpointConfig };
+
+if (require.main === module) {
+  main().catch((error) => {
+    const result = { allowed: false, reason: `guard-error:${error.message}` };
+    saveGuardState(result);
+    console.error(`[sc-license] DENY: ${result.reason}`);
+    process.exit(1);
+  });
+}

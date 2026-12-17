@@ -1,0 +1,16 @@
+[Unit]
+Description=SC 1FORCR IP Limit Checker
+After=network.target sc-1forcr-api.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=${APP_DIR}
+EnvironmentFile=${APP_DIR}/.env
+Environment=NODE_ENV=production
+Environment=UV_THREADPOOL_SIZE=2
+ExecStart=/usr/bin/node ${APP_DIR}/iplimit-checker.js
+Nice=10
+CPUQuota=50%
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true

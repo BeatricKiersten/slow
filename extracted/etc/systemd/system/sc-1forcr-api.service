@@ -1,0 +1,21 @@
+[Unit]
+Description=SC 1FORCR API
+After=network.target xray.service nginx.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+EnvironmentFile=${APP_DIR}/.env
+Environment=NODE_ENV=production
+Environment=UV_THREADPOOL_SIZE=2
+ExecStart=/usr/bin/node ${APP_DIR}/api.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+TasksMax=256
+MemoryMax=${SC_API_MEMORY_MAX}
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,862 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE="/etc/sc-1forcr.env"
+load_env_file() {
+  local file="$1" line key value
+  [[ -f "${file}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# || "${line}" != *"="* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    # Trim tanpa subshell: timer memanggil script ini tiap 15 menit, jadi
+    # ratusan fork printf|tr per siklus idle tidak sepadan.
+    key="${key//[[:space:]]/}"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "${#value}" -ge 2 ]]; then
+      if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+        value="${value:1:${#value}-2}"
+      elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+        value="${value:1:${#value}-2}"
+      fi
+    fi
+    printf -v "${key}" '%s' "${value}"
+    export "${key}"
+  done < "${file}"
+}
+load_env_file "${ENV_FILE}"
+
+DOMAIN="${DOMAIN:-unknown}"
+DB_PATH="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
+ONLINE_NOTIFY_ENABLE="${ONLINE_NOTIFY_ENABLE:-1}"
+ONLINE_NOTIFY_INTERVAL_HOURS="$(echo "${ONLINE_NOTIFY_INTERVAL_HOURS:-3}" | tr -cd '0-9')"
+ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS="$(echo "${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS:-300}" | tr -cd '0-9')"
+SSH_HC_AUTH_LOOKBACK_HOURS="$(echo "${SSH_HC_AUTH_LOOKBACK_HOURS:-24}" | tr -cd '0-9')"
+ZIVPN_HANDOFF_GRACE_SECONDS="$(echo "${ZIVPN_HANDOFF_GRACE_SECONDS:-90}" | tr -cd '0-9')"
+ONLINE_NOTIFY_STATE_FILE="/var/lib/sc-1forcr/online-notify.last"
+ONLINE_NOTIFY_STATUS_FILE="/var/lib/sc-1forcr/online-notify.status"
+ONLINE_NOTIFY_LIVE_STATE_FILE="${ONLINE_NOTIFY_LIVE_STATE_FILE:-/var/lib/sc-1forcr/online-live.env}"
+ONLINE_NOTIFY_STATE_ONLY="${ONLINE_NOTIFY_STATE_ONLY:-0}"
+[[ -z "${ONLINE_NOTIFY_INTERVAL_HOURS}" || "${ONLINE_NOTIFY_INTERVAL_HOURS}" -lt 1 || "${ONLINE_NOTIFY_INTERVAL_HOURS}" -gt 168 ]] && ONLINE_NOTIFY_INTERVAL_HOURS="3"
+[[ -z "${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS}" || "${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS}" -lt 60 || "${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS}" -gt 86400 ]] && ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS="300"
+[[ -z "${SSH_HC_AUTH_LOOKBACK_HOURS}" || "${SSH_HC_AUTH_LOOKBACK_HOURS}" -lt 1 || "${SSH_HC_AUTH_LOOKBACK_HOURS}" -gt 168 ]] && SSH_HC_AUTH_LOOKBACK_HOURS="24"
+[[ -z "${ZIVPN_HANDOFF_GRACE_SECONDS}" || "${ZIVPN_HANDOFF_GRACE_SECONDS}" -lt 3 || "${ZIVPN_HANDOFF_GRACE_SECONDS}" -gt 120 ]] && ZIVPN_HANDOFF_GRACE_SECONDS="90"
+
+if [[ "${ONLINE_NOTIFY_ENABLE}" != "1" && "${ONLINE_NOTIFY_STATE_ONLY}" != "1" ]]; then
+  exit 0
+fi
+if [[ "${ONLINE_NOTIFY_STATE_ONLY}" != "1" ]] && { [[ -z "${TELEGRAM_BOT_TOKEN}" ]] || [[ -z "${TELEGRAM_CHAT_ID}" ]]; }; then
+  echo "[online-notify] TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID belum diisi di /etc/sc-1forcr.env; notif online dilewati." >&2
+  exit 0
+fi
+
+SEND_TG_ERROR=""
+SEND_TG_TRANSIENT="0"
+SEND_TG_PARTS="0"
+# Laporan memakai parse_mode HTML (judul tebal + kutipan). Semua teks dari luar
+# (domain, username) di-escape lewat html_escape; kalau Telegram tetap menolak
+# HTML-nya (400 can't parse entities), bagian itu dikirim ulang sebagai teks polos.
+# Pakai sed, bukan ${s//&/...}: di bash 5.2 "&" pada pengganti berarti teks
+# yang cocok (patsub_replacement), sehingga hasilnya salah.
+html_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+html_to_plain() {
+  printf '%s' "$1" | sed -e 's/<[^>]*>//g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g'
+}
+
+send_tg() {
+  local text="$1" parse_mode="${2:-}" resp attempt code wait_sec
+  local -a mode_arg=()
+  SEND_TG_ERROR=""
+  SEND_TG_TRANSIENT="0"
+  [[ -z "${text}" ]] && return 0
+  [[ -n "${parse_mode}" ]] && mode_arg=(-d "parse_mode=${parse_mode}")
+  for attempt in 1 2; do
+    resp="$(curl -sS --connect-timeout 10 --max-time 20 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+      -d "chat_id=${TELEGRAM_CHAT_ID}" \
+      -d "disable_web_page_preview=true" \
+      "${mode_arg[@]}" \
+      --data-urlencode "text=${text}" 2>&1 || true)"
+    [[ "${resp}" == *'"ok":true'* ]] && return 0
+    SEND_TG_ERROR="$(printf '%s' "${resp}" | tr -d '\n' | cut -c1-300)"
+    [[ -z "${SEND_TG_ERROR}" ]] && SEND_TG_ERROR="tidak ada respons dari api.telegram.org"
+    code="$(printf '%s' "${resp}" | sed -n 's/.*"error_code":\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    # 4xx selain 429 (token salah, chat tidak ada, bot diblokir) tidak sembuh
+    # dengan diulang. Gangguan jaringan, 429, dan 5xx layak dicoba sekali lagi.
+    if [[ -n "${code}" && "${code}" != "429" && "${code}" -lt 500 ]]; then
+      return 1
+    fi
+    SEND_TG_TRANSIENT="1"
+    if [[ "${attempt}" -ge 2 ]]; then
+      break
+    fi
+    wait_sec="$(printf '%s' "${resp}" | sed -n 's/.*"retry_after":\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    [[ "${wait_sec}" =~ ^[0-9]+$ && "${wait_sec}" -ge 1 ]] || wait_sec=5
+    [[ "${wait_sec}" -gt 20 ]] && wait_sec=20
+    echo "[online-notify] kirim gagal (${SEND_TG_ERROR:0:120}); ulang dalam ${wait_sec} detik."
+    sleep "${wait_sec}"
+  done
+  return 1
+}
+
+# Telegram menolak pesan di atas 4096 karakter (400 message is too long). VPS
+# ramai dengan ratusan akun online mudah melewatinya, jadi laporan dipecah di
+# batas baris dan dianggap terkirim hanya bila semua bagian diterima.
+send_tg_report() {
+  local text="$1" limit=3800 chunk="" line total idx part in_quote=0
+  local -a chunks=()
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${#line}" -gt "${limit}" ]]; then
+      line="${line:0:${limit}}"
+    fi
+    if [[ -n "${chunk}" && $(( ${#chunk} + ${#line} + 30 )) -gt "${limit}" ]]; then
+      # Kutipan yang terpotong ditutup di bagian ini dan dibuka lagi di bagian
+      # berikutnya, supaya HTML tiap bagian tetap utuh.
+      if [[ "${in_quote}" == "1" ]]; then
+        chunk+="</blockquote>"
+        [[ "${line}" == "<blockquote>"* ]] || line="<blockquote>${line}"
+      fi
+      chunks+=("${chunk}")
+      chunk=""
+    fi
+    [[ "${line}" == *"<blockquote>"* ]] && in_quote=1
+    [[ "${line}" == *"</blockquote>" ]] && in_quote=0
+    if [[ -n "${chunk}" ]]; then
+      chunk+=$'\n'"${line}"
+    else
+      chunk="${line}"
+    fi
+  done <<< "${text}"
+  if [[ -n "${chunk}" ]]; then
+    chunks+=("${chunk}")
+  fi
+  total="${#chunks[@]}"
+  SEND_TG_PARTS="${total}"
+  for (( idx = 0; idx < total; idx++ )); do
+    part="${chunks[idx]}"
+    if [[ "${idx}" -gt 0 ]]; then
+      part="╭━━〔 <b>LAPORAN AKUN ONLINE (lanjutan $(( idx + 1 ))/${total})</b> 〕"$'\n'"${part}"
+      sleep 1
+    fi
+    if ! send_tg "${part}" HTML; then
+      [[ "${SEND_TG_ERROR}" == *"parse entities"* ]] || return 1
+      send_tg "$(html_to_plain "${part}")" || return 1
+    fi
+  done
+  return 0
+}
+
+write_online_notify_status() {
+  local result="$1" retry_at="${2:-}" error="${3:-}" tmp
+  mkdir -p "$(dirname "${ONLINE_NOTIFY_STATUS_FILE}")" >/dev/null 2>&1 || true
+  tmp="${ONLINE_NOTIFY_STATUS_FILE}.$$"
+  {
+    printf 'ONLINE_NOTIFY_LAST_RESULT=%s\n' "${result}"
+    printf 'ONLINE_NOTIFY_LAST_ATTEMPT_AT=%s\n' "$(date +%s 2>/dev/null || echo 0)"
+    if [[ -n "${retry_at}" ]]; then
+      printf 'ONLINE_NOTIFY_RETRY_AFTER=%s\n' "${retry_at}"
+    fi
+    if [[ -n "${error}" ]]; then
+      printf 'ONLINE_NOTIFY_LAST_ERROR=%s\n' "${error}"
+    fi
+  } > "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${ONLINE_NOTIFY_STATUS_FILE}" >/dev/null 2>&1 || true
+}
+
+should_send_online_report() {
+  if [[ "${FORCE_ONLINE_NOTIFY:-0}" == "1" ]]; then
+    return 0
+  fi
+  local now_ts last_ts interval_sec retry_at
+  now_ts="$(date +%s 2>/dev/null || echo 0)"
+  [[ -z "${now_ts}" || ! "${now_ts}" =~ ^[0-9]+$ ]] && now_ts=0
+  # Jeda setelah gagal kirim, supaya pemicu beruntun saat update tidak
+  # masing-masing menunggu timeout Telegram dan VPS kecil tidak dibebani.
+  retry_at="$(awk -F= '$1 == "ONLINE_NOTIFY_RETRY_AFTER" { print $2; exit }' "${ONLINE_NOTIFY_STATUS_FILE}" 2>/dev/null | tr -cd '0-9' || true)"
+  # Jeda terpanjang 1 jam; nilai lebih jauh berarti jam VPS sempat meloncat
+  # atau file rusak, abaikan supaya notif tidak terkunci lama.
+  if [[ "${retry_at}" =~ ^[0-9]{1,12}$ && "${now_ts}" -gt 0 && "${now_ts}" -lt "${retry_at}" && \
+        "${retry_at}" -le $(( now_ts + 3600 )) ]]; then
+    return 1
+  fi
+  interval_sec=$(( ONLINE_NOTIFY_INTERVAL_HOURS * 3600 ))
+  [[ "${interval_sec}" -lt 3600 ]] && interval_sec=3600
+  last_ts=0
+  if [[ -f "${ONLINE_NOTIFY_STATE_FILE}" ]]; then
+    last_ts="$(tr -cd '0-9' < "${ONLINE_NOTIFY_STATE_FILE}" 2>/dev/null || echo 0)"
+    [[ -z "${last_ts}" || ! "${last_ts}" =~ ^[0-9]{1,12}$ ]] && last_ts=0
+  fi
+  # Stempel di masa depan (jam VPS sempat maju lalu dikoreksi NTP) dulu bisa
+  # memblokir notif sampai waktu itu tiba. Anggap tidak valid.
+  if [[ "${now_ts}" -gt 0 && "${last_ts}" -gt "${now_ts}" ]]; then
+    last_ts=0
+  fi
+  if [[ "${last_ts}" -gt 0 && "${now_ts}" -gt 0 && $(( now_ts - last_ts )) -lt "${interval_sec}" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+mark_online_report_sent() {
+  local now_ts
+  now_ts="$(date +%s 2>/dev/null || echo 0)"
+  [[ -z "${now_ts}" || ! "${now_ts}" =~ ^[0-9]+$ ]] && return 0
+  mkdir -p "$(dirname "${ONLINE_NOTIFY_STATE_FILE}")" >/dev/null 2>&1 || true
+  printf '%s\n' "${now_ts}" > "${ONLINE_NOTIFY_STATE_FILE}" 2>/dev/null || true
+  write_online_notify_status "ok"
+}
+
+mark_online_report_failed() {
+  local now_ts backoff
+  now_ts="$(date +%s 2>/dev/null || echo 0)"
+  [[ "${now_ts}" =~ ^[0-9]+$ ]] || now_ts=0
+  # Gangguan sementara (jaringan, 429, 5xx) dicoba lagi di cek 15 menit
+  # berikutnya. Penolakan tetap (token salah, chat tidak ada, bot diblokir)
+  # baru diulang 1 jam lagi, atau segera setelah setting diubah dari menu.
+  if [[ "${SEND_TG_TRANSIENT}" == "1" ]]; then
+    backoff=600
+  else
+    backoff=3600
+  fi
+  write_online_notify_status "gagal" "$(( now_ts + backoff ))" "${SEND_TG_ERROR:-unknown}"
+}
+
+# Cek jadwal SEBELUM mengumpulkan data. Timer memeriksa tiap 15 menit, jadi
+# siklus yang belum waktunya harus selesai murah tanpa journalctl/ss/sqlite.
+# Mode STATE_ONLY (capacity analyzer) selalu mengumpulkan data dan tidak kirim.
+if [[ "${ONLINE_NOTIFY_STATE_ONLY}" != "1" ]] && ! should_send_online_report; then
+  exit 0
+fi
+
+detect_udphc_service() {
+  if systemctl is-active --quiet sc-1forcr-udpcustom 2>/dev/null; then
+    echo "sc-1forcr-udpcustom"
+    return
+  fi
+  if systemctl is-active --quiet udp-custom 2>/dev/null; then
+    echo "udp-custom"
+    return
+  fi
+  # systemctl cat mengecek satu unit saja. list-unit-files memuat semua unit,
+  # dan dengan pipefail grep -q bisa membuat systemctl kena SIGPIPE sehingga
+  # unit yang ada dianggap tidak ada.
+  if systemctl cat sc-1forcr-udpcustom.service >/dev/null 2>&1; then
+    echo "sc-1forcr-udpcustom"
+    return
+  fi
+  if systemctl cat udp-custom.service >/dev/null 2>&1; then
+    echo "udp-custom"
+    return
+  fi
+  echo "${UDPCUSTOM_SERVICE:-sc-1forcr-udpcustom}"
+}
+
+refresh_zivpn_live_from_api_log() {
+  [[ -f "${DB_PATH}" ]] || return 0
+  local has_live_table lookback
+  has_live_table="$(sqlite3 "${DB_PATH}" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='zivpn_live_sessions';" 2>/dev/null || echo 0)"
+  [[ "${has_live_table}" == "1" ]] || return 0
+
+  lookback="${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS:-300}"
+  [[ -z "${lookback}" || ! "${lookback}" =~ ^[0-9]+$ ]] && lookback="300"
+  if [[ "${lookback}" -lt 300 ]]; then lookback="300"; fi
+  if [[ "${lookback}" -gt 3600 ]]; then lookback="3600"; fi
+
+  journalctl -u sc-1forcr-api --since "-${lookback} seconds" -n 1000 -o short-unix --no-pager 2>/dev/null \
+    | awk '
+      /\[zivpn-auth\]/ && /result=allow/ {
+        ts=0; u=""; ip="";
+        if (match($0, /^[0-9]+(\.[0-9]+)?/)) {
+          ts_raw=substr($0, RSTART, RLENGTH);
+          sub(/\..*$/, "", ts_raw);
+          ts=ts_raw+0;
+        }
+        if (match($0, /user=[^ ]+/)) { u=substr($0, RSTART+5, RLENGTH-5) }
+        if (match($0, /ip=[^ ]+/)) { ip=substr($0, RSTART+3, RLENGTH-3) }
+        if (u ~ /^[a-zA-Z0-9._-]+$/ && ip ~ /^[0-9a-fA-F:.]+$/ && ip != "127.0.0.1" && ip != "::1" && ts > 0) {
+          print tolower(u) "|" ip "|" ts
+        }
+      }
+    ' | awk -F'|' '
+      {
+        key=$1 "|" $2;
+        ts=$3+0;
+        if (ts > max[key]) max[key]=ts;
+      }
+      END {
+        for (k in max) print k "|" max[k];
+      }
+    ' | while IFS='|' read -r u ip ev_ts; do
+      [[ -z "${u}" || -z "${ip}" || -z "${ev_ts}" ]] && continue
+      is_active="$(sqlite3 "${DB_PATH}" "SELECT COUNT(1) FROM account_sshs WHERE LOWER(username)=LOWER('${u}') AND UPPER(TRIM(COALESCE(status,'')))='AKTIF';" 2>/dev/null || echo 0)"
+      [[ "${is_active}" == "1" ]] || continue
+      sqlite3 "${DB_PATH}" "
+        INSERT INTO zivpn_live_sessions(username, ip, first_seen, last_seen, hits)
+        VALUES('${u}', '${ip}', ${ev_ts}, ${ev_ts}, 1)
+        ON CONFLICT(username, ip)
+        DO UPDATE SET
+          first_seen = CASE
+            WHEN excluded.first_seen < zivpn_live_sessions.first_seen THEN excluded.first_seen
+            ELSE zivpn_live_sessions.first_seen
+          END,
+          last_seen = CASE
+            WHEN excluded.last_seen > zivpn_live_sessions.last_seen THEN excluded.last_seen
+            ELSE zivpn_live_sessions.last_seen
+          END,
+          hits = zivpn_live_sessions.hits + 1;
+      " >/dev/null 2>&1 || true
+    done
+}
+
+ssh_users=""
+ssh_tracker_ready="0"
+if [[ -x /usr/local/sbin/sc-1forcr-ssh-live ]]; then
+  if ssh_users="$(/usr/local/sbin/sc-1forcr-ssh-live list 2>/dev/null)"; then
+    ssh_tracker_ready="1"
+  fi
+fi
+if [[ "${ssh_tracker_ready}" != "1" ]]; then
+ssh_users="$(
+  dropbear_main_port="$(echo "${DROPBEAR_PORT:-109}" | tr -cd '0-9')"
+  dropbear_alt_port="$(echo "${DROPBEAR_ALT_PORT:-143}" | tr -cd '0-9')"
+  [[ -z "${dropbear_main_port}" ]] && dropbear_main_port="109"
+  [[ -z "${dropbear_alt_port}" ]] && dropbear_alt_port="143"
+  tmp_ss_pid_ip="$(mktemp)"
+  tmp_pid_user="$(mktemp)"
+  tmp_pair="$(mktemp)"
+  tmp_db_ports="$(mktemp)"
+  tmp_db_pids="$(mktemp)"
+  tmp_recent="$(mktemp)"
+  trap 'rm -f "${tmp_ss_pid_ip:-}" "${tmp_pid_user:-}" "${tmp_pair:-}" "${tmp_db_ports:-}" "${tmp_db_pids:-}" "${tmp_recent:-}"' RETURN
+
+  ss -Htnp state established 2>/dev/null | awk -v p1="${dropbear_main_port}" -v p2="${dropbear_alt_port}" '
+    {
+      l=$3
+      r=$4
+      if (l !~ /:[0-9]+$/ || r !~ /:[0-9]+$/) { l=$4; r=$5 }
+      if (l ~ /:22$/ || l ~ (":" p1 "$") || l ~ (":" p2 "$")) {
+        ip=r
+        gsub(/^\[/, "", ip)
+        gsub(/\]$/, "", ip)
+        sub(/:[0-9]+$/, "", ip)
+        if (ip == "") next
+        s=$0
+        while (match(s, /pid=[0-9]+/)) {
+          pid=substr(s, RSTART + 4, RLENGTH - 4)
+          if (pid ~ /^[0-9]+$/) print pid, ip
+          s=substr(s, RSTART + RLENGTH)
+        }
+      }
+    }' | sort -u > "${tmp_ss_pid_ip}" || true
+
+  if [[ -s "${tmp_ss_pid_ip}" ]]; then
+    pid_csv="$(awk '{print $1}' "${tmp_ss_pid_ip}" | sort -u | paste -sd, -)"
+    if [[ -n "${pid_csv}" ]]; then
+      ps -o pid=,args= -p "${pid_csv}" 2>/dev/null | awk '
+        {
+          pid=$1
+          $1=""
+          sub(/^[[:space:]]+/, "", $0)
+          u=""
+          if ($0 ~ /^sshd:/) {
+            u=$0
+            sub(/^sshd:[[:space:]]*/, "", u)
+            sub(/[[:space:]].*$/, "", u)
+            sub(/@.*$/, "", u)
+            sub(/\[.*$/, "", u)
+          } else if ($0 ~ /^dropbear[^[:space:]]*[[:space:]]+\[[^]]+\]/ || $0 ~ /\/dropbear-[^[:space:]]+[[:space:]]+\[[^]]+\]/) {
+            u=$0
+            sub(/^.*\[/, "", u)
+            sub(/\].*$/, "", u)
+          } else next
+          u=tolower(u)
+          if (u ~ /^[a-z0-9._-]+$/ && u != "root" && u != "priv" && u != "net" && u != "unknown") print pid, u
+        }' > "${tmp_pid_user}" || true
+
+      awk '
+        NR==FNR { u[$1]=$2; next }
+        {
+          pid=$1; ip=$2
+          if ((pid in u) && ip != "") print u[pid], ip
+        }' "${tmp_pid_user}" "${tmp_ss_pid_ip}" | sort -u > "${tmp_pair}" || true
+    fi
+  fi
+
+  # Fallback 1: active port -> map dari auth dropbear.
+  if [[ ! -s "${tmp_pair}" ]]; then
+    ss -Htnp state established 2>/dev/null | awk -v p1="${dropbear_main_port}" -v p2="${dropbear_alt_port}" '
+      function p(v,   s,n,a,port) {
+        s=v; gsub(/^\[/, "", s); gsub(/\]$/, "", s);
+        n=split(s, a, ":"); port=a[n];
+        if (port ~ /^[0-9]+$/ && port+0>=1 && port+0<=65535) return port;
+        return "";
+      }
+      {
+        l=$3; r=$4;
+        if (p(l)=="" || p(r)=="") { l=$4; r=$5; }
+        lp=p(l); rp=p(r);
+        if (lp==p1 || lp==p2) { if (rp ~ /^[0-9]+$/ && rp+0>=1 && rp+0<=65535) act[rp]=1; }
+        else if (rp==p1 || rp==p2) { if (lp ~ /^[0-9]+$/ && lp+0>=1 && lp+0<=65535) act[lp]=1; }
+      }
+      END { for (k in act) print k; }' > "${tmp_db_ports}" || true
+    if [[ -s "${tmp_db_ports}" ]]; then
+      journalctl -u dropbear --since "-${SSH_HC_AUTH_LOOKBACK_HOURS} hours" -n "${DROPBEAR_LOG_MAX_LINES:-12000}" --no-pager 2>/dev/null | awk '
+        NR==FNR { ap[$1]=1; next }
+        /auth succeeded for /{
+          u=$0;
+          sub(/^.*auth succeeded for /,"",u);
+          sub(/^'\''/,"",u); sub(/^"/,"",u);
+          sub(/'\''.*/,"",u); sub(/".*/,"",u);
+          sub(/[[:space:]].*$/,"",u);
+          u=tolower(u);
+          if (u !~ /^[a-z0-9._-]+$/ || u=="root" || u=="priv" || u=="net" || u=="unknown") next;
+          src=$0; sub(/^.* from /, "", src); gsub(/[[:space:]]+$/, "", src);
+          port=src; sub(/^.*:/, "", port);
+          if (!(port in ap)) next;
+          last_user[port]=u;
+        }
+        END {
+          for (port in last_user) c[last_user[port]]++;
+          for (u in c) print u, c[u];
+        }' "${tmp_db_ports}" - > "${tmp_recent}" || true
+      if [[ -s "${tmp_recent}" ]]; then
+        awk '{ printf "%s(%d)\n", $1, ($2+0) }' "${tmp_recent}" | sort
+        exit 0
+      fi
+    fi
+  fi
+
+  # Fallback 2: process list.
+  if [[ ! -s "${tmp_pair}" ]]; then
+    ps -eo args= 2>/dev/null | awk '
+      {
+        u="";
+        if ($0 ~ /^sshd:[[:space:]]+/) {
+          if ($0 ~ /\[priv\]/ || $0 ~ /\[preauth\]/ || $0 ~ /\[listener\]/) next;
+          u=$0; sub(/^sshd:[[:space:]]*/, "", u); sub(/[[:space:]].*$/, "", u); sub(/@.*$/, "", u); sub(/\[.*$/, "", u);
+        } else if ($0 ~ /^dropbear[^[:space:]]*[[:space:]]+\[[^]]+\]/ || $0 ~ /\/dropbear-[^[:space:]]+[[:space:]]+\[[^]]+\]/) {
+          u=$0; sub(/^.*\[/, "", u); sub(/\].*$/, "", u);
+        } else next;
+        u=tolower(u);
+        if (u ~ /^[a-z0-9._-]+$/ && u!="root" && u!="priv" && u!="net" && u!="unknown") c[u]++;
+      }
+      END { for (u in c) printf "%s(%d)\n", u, c[u]; }' | sort
+    exit 0
+  fi
+
+  # Primary
+  awk '{ if ($1 ~ /^[a-z0-9._-]+$/) c[$1]++ } END { for (u in c) printf "%s(%d)\n", u, c[u] }' "${tmp_pair}" | sort || true
+)"
+fi
+ssh_cnt="$(echo "${ssh_users}" | awk 'NF{n++} END{print n+0}')"
+if [[ "${ssh_cnt}" -eq 0 && "${ssh_tracker_ready}" != "1" ]]; then
+  ssh_users="$(
+    journalctl -u dropbear --since "-3 min" -n "${DROPBEAR_RECENT_LOG_MAX_LINES:-5000}" --no-pager 2>/dev/null | awk '
+      function parse_pid(line,   p) {
+        if (match(line, /\[[0-9]+\]/)) {
+          p=substr(line, RSTART+1, RLENGTH-2);
+          if (p ~ /^[0-9]+$/) return p;
+        }
+        return "";
+      }
+      /auth succeeded for /{
+        pid=parse_pid($0);
+        u=$0;
+        sub(/^.*auth succeeded for /,"",u);
+        sub(/^'\''/,"",u); sub(/^"/,"",u);
+        sub(/'\''.*/,"",u); sub(/".*/,"",u);
+        sub(/[[:space:]].*$/,"",u);
+        u=tolower(u);
+        if (u !~ /^[a-z0-9._-]+$/ || u=="root" || u=="priv" || u=="net" || u=="unknown") next;
+        if (pid != "") auth_by_pid[pid]=u; else auth_no_pid[u]=1;
+        next;
+      }
+      /Exit \(|Exit before auth:/{
+        pid=parse_pid($0);
+        if (pid != "") delete auth_by_pid[pid];
+      }
+      END{
+        for (pid in auth_by_pid) seen[auth_by_pid[pid]]++;
+        for (u in auth_no_pid) seen[u]++;
+        for (u in seen) printf "%s(%d)\n", u, seen[u];
+      }' | sort
+  )"
+  ssh_cnt="$(echo "${ssh_users}" | awk 'NF{n++} END{print n+0}')"
+fi
+
+xray_users=""
+xray_tracker_users=""
+xray_log_users=""
+xray_cnt=0
+xray_tracker_ready="0"
+if [[ -x /usr/local/sbin/sc-1forcr-xray-live ]]; then
+  if /usr/local/sbin/sc-1forcr-xray-live capabilities 2>/dev/null | grep -qx 'rows-v3'; then
+    if xray_tracker_users="$(/usr/local/sbin/sc-1forcr-xray-live rows-v3 2>/dev/null | awk -F'|' '
+      $1 ~ /^(vmess|vless|trojan)$/ && $2 ~ /^[a-z0-9._-]+$/ {
+        socketc=($3 ~ /^[0-9]+$/ ? $3+0 : 0);
+        activec=($4 ~ /^[0-9]+$/ ? $4+0 : 0);
+        if (socketc<=0 && activec<=0) next;
+        n=(activec>0 ? activec : 1);
+        if (!(tolower($2) in count) || n>count[tolower($2)]) count[tolower($2)]=n;
+      }
+      END { for (u in count) printf "%s(%d)\n", u, count[u]; }
+    ' | sort)"; then
+      xray_tracker_ready="1"
+    fi
+  elif xray_tracker_users="$(/usr/local/sbin/sc-1forcr-xray-live list 2>/dev/null)"; then
+    xray_tracker_ready="1"
+  fi
+fi
+if [[ -f /var/log/xray/access.log ]]; then
+  xray_now="$(date +%s 2>/dev/null || echo 0)"
+  [[ "${xray_now}" =~ ^[0-9]+$ ]] || xray_now="0"
+  xray_log_users="$(tail -n 8000 /var/log/xray/access.log 2>/dev/null \
+    | awk -v now="${xray_now}" -v win="${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS}" -v min_hits="${XRAY_MIN_HITS_PER_IP:-2}" '
+      function clean(v) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", v);
+        return v;
+      }
+      function line_ts(line, stamp) {
+        if (line !~ /^[0-9][0-9][0-9][0-9]\/[0-9][0-9]\/[0-9][0-9][[:space:]]+[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) return now;
+        stamp=substr(line, 1, 19);
+        gsub(/[\/:]/, " ", stamp); gsub(/[[:space:]]+/, " ", stamp);
+        return mktime(stamp);
+      }
+      function norm_ip(v, colon_count) {
+        v=tolower(clean(v)); sub(/^(tcp|udp):/, "", v);
+        if (v ~ /^\[/) { sub(/^\[/, "", v); sub(/\](:[0-9]+)?$/, "", v); return v; }
+        colon_count=gsub(/:/, ":", v);
+        if (colon_count==1) sub(/:[0-9]+$/, "", v);
+        return v;
+      }
+      function usable_ip(v) {
+        if (v=="" || v=="::" || v=="::1" || v=="localhost") return 0;
+        if (v ~ /^127(\.|$)/ || v ~ /^::ffff:127(\.|$)/) return 0;
+        return (v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || v ~ /^[0-9a-f:]+$/);
+      }
+      function network_group(v, parts) {
+        if (v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+          split(v, parts, /\./); return "4:" parts[1] "." parts[2] ".0.0/16";
+        }
+        if (v ~ /^[0-9a-f:]+$/) {
+          split(v, parts, /:/); return "6:" parts[1] ":" parts[2] ":" parts[3] ":" parts[4] "::/64";
+        }
+        return "";
+      }
+      {
+        ts=line_ts($0); if (ts>0 && now>0 && ts < (now-win)) next;
+        u=""; src="";
+        if (match($0, /"email":"[^"]+"/)) {
+          u=substr($0, RSTART+9, RLENGTH-10);
+        } else if (match($0, /email:[[:space:]]*[^[:space:]]+/)) {
+          u=substr($0, RSTART, RLENGTH); sub(/^email:[[:space:]]*/, "", u);
+        } else if (match($0, /"user":"[^"]+"/)) {
+          u=substr($0, RSTART+8, RLENGTH-9);
+        } else if (match($0, /user:[[:space:]]*[^[:space:]]+/)) {
+          u=substr($0, RSTART, RLENGTH); sub(/^user:[[:space:]]*/, "", u);
+        }
+        if (match($0, /"source":"[^"]+"/)) {
+          src=substr($0, RSTART+10, RLENGTH-11);
+        } else if (match($0, /from[[:space:]]+[^[:space:]]+/)) {
+          src=substr($0, RSTART, RLENGTH); sub(/^from[[:space:]]+/, "", src);
+        }
+        u=clean(tolower(u)); if (u !~ /^[a-z0-9._-]+$/) next;
+        auth[u]=1; ip=norm_ip(src); if (!usable_ip(ip)) next;
+        key=u SUBSEP ip; hits[key]++;
+        if (!(key in first_ts) || ts<first_ts[key]) first_ts[key]=ts;
+        if (!(key in last_ts) || ts>last_ts[key]) last_ts[key]=ts;
+      }
+      END {
+        for (key in hits) {
+          split(key, a, SUBSEP); u=a[1]; ip=a[2];
+          if (!(u in newest_ts) || last_ts[key]>=newest_ts[u]) {
+            newest_ts[u]=last_ts[key]; newest_ip[u]=ip;
+          }
+        }
+        for (key in hits) {
+          split(key, a, SUBSEP); u=a[1]; ip=a[2]; newest_key=u SUBSEP newest_ip[u];
+          if (ip!=newest_ip[u] && (hits[key]<min_hits || last_ts[key]<first_ts[newest_key])) continue;
+          group=network_group(ip); if (group=="") continue;
+          group_key=u SUBSEP group; if (group_key in group_seen) continue;
+          group_seen[group_key]=1;
+          if (group ~ /^4:/) v4[u]++; else v6[u]++;
+        }
+        for (u in auth) {
+          c4=(u in v4 ? v4[u] : 0); c6=(u in v6 ? v6[u] : 0);
+          estimated=(c4>0 && c6>0 ? (c4>c6 ? c4 : c6) : c4+c6);
+          if (estimated<1) estimated=1;
+          printf "%s(%d)\n", u, estimated;
+        }
+      }
+    ' | sort || true)"
+fi
+xray_users="$(printf '%s\n%s\n' "${xray_tracker_users}" "${xray_log_users}" | awk '
+  NF {
+    row=$0; user=row; count=1;
+    if (row ~ /\([0-9]+\)$/) {
+      raw=row; sub(/^.*\(/, "", raw); sub(/\)$/, "", raw); count=raw+0;
+      sub(/\([0-9]+\)$/, "", user);
+    }
+    user=tolower(user);
+    if (user !~ /^[a-z0-9._-]+$/) next;
+    if (!(user in max_count) || count>max_count[user]) max_count[user]=count;
+  }
+  END { for (user in max_count) printf "%s(%d)\n", user, max_count[user]; }
+' | sort)"
+xray_cnt="$(echo "${xray_users}" | awk 'NF{n++} END{print n+0}')"
+xray_monitor_mode="NO_ACTIVITY"
+if [[ -n "${xray_tracker_users}" && -n "${xray_log_users}" ]]; then
+  xray_monitor_mode="SOCKET+AUTH_LOG"
+elif [[ -n "${xray_tracker_users}" ]]; then
+  xray_monitor_mode="REALTIME_SOCKET"
+elif [[ -n "${xray_log_users}" ]]; then
+  xray_monitor_mode="AUTH_LOG_FALLBACK"
+elif [[ "${xray_tracker_ready}" == "1" ]]; then
+  xray_monitor_mode="REALTIME_SOCKET"
+fi
+
+udphc_service="$(detect_udphc_service)"
+udphc_now="$(date +%s 2>/dev/null || echo 0)"
+[[ -z "${udphc_now}" || ! "${udphc_now}" =~ ^[0-9]+$ ]] && udphc_now="0"
+udphc_users="$(journalctl -u "${udphc_service}" -n 4000 -o short-unix --no-pager 2>/dev/null \
+  | awk -v now="${udphc_now}" -v win="${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS}" '
+    {
+      ts=0
+      if (match($0, /^[0-9]+(\.[0-9]+)?/)) {
+        raw=substr($0, RSTART, RLENGTH)
+        sub(/\..*$/, "", raw)
+        ts=raw+0
+      }
+      if (ts <= 0) ts=now
+
+      u=""; src=""
+      low=tolower($0)
+      if (match($0, /\[user:[^]]+\]/)) {
+        u=substr($0, RSTART+6, RLENGTH-7)
+      } else if (match($0, /user[=: ][^ ,\]]+/)) {
+        u=substr($0, RSTART, RLENGTH)
+        sub(/^user[=: ]/, "", u)
+      }
+      if (match($0, /src[=: ][^ ,\]]+/)) {
+        src=substr($0, RSTART, RLENGTH)
+        sub(/^src[=: ]/, "", src)
+      }
+      u=tolower(u)
+      key=u "|" src
+      if (u ~ /^[a-z0-9._-]+$/) {
+        if (low ~ /disconnected|logout|closed/) {
+          delete ses[key]
+          delete seen[key]
+        } else {
+          ses[key]=1
+          seen[key]=ts
+        }
+      }
+    }
+    END {
+      for (k in ses) {
+        if ((now - seen[k]) > win) continue
+        split(k, a, /\|/)
+        if (a[1] != "") c[a[1]]++
+      }
+      for (u in c) printf "%s(%d)\n", u, c[u]
+    }
+  ' | sort || true)"
+udphc_cnt="$(echo "${udphc_users}" | awk 'NF{n++} END{print n+0}')"
+
+zivpn_users=""
+zivpn_cnt=0
+if [[ -f "${DB_PATH}" ]]; then
+  has_zivpn_live_table="$(sqlite3 "${DB_PATH}" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='zivpn_live_sessions';" 2>/dev/null || echo 0)"
+  if [[ "${has_zivpn_live_table}" == "1" ]]; then
+    # Pipeline journalctl di dalamnya jalan dengan pipefail; kalau journal
+    # rusak, jangan sampai seluruh laporan batal terkirim.
+    refresh_zivpn_live_from_api_log || true
+    zivpn_users="$(sqlite3 -separator '|' "${DB_PATH}" "
+      WITH active AS (
+        SELECT LOWER(z.username) AS username, z.ip, z.last_seen
+        FROM zivpn_live_sessions z
+        JOIN account_sshs s ON LOWER(s.username)=LOWER(z.username)
+        WHERE z.last_seen >= (strftime('%s','now') - ${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS})
+          AND UPPER(TRIM(COALESCE(s.status,'')))='AKTIF'
+      ),
+      active_filtered AS (
+        SELECT a.username, a.ip
+        FROM active a
+        JOIN (
+          SELECT username, MAX(last_seen) AS max_last_seen
+          FROM active
+          GROUP BY username
+        ) m ON m.username = a.username
+        WHERE (m.max_last_seen - a.last_seen) <= ${ZIVPN_HANDOFF_GRACE_SECONDS}
+      ),
+      agg AS (
+        SELECT username, COUNT(DISTINCT ip) AS ip_count
+        FROM active_filtered
+        GROUP BY username
+      )
+      SELECT username || '(' || ip_count || 'ip)'
+      FROM agg
+      ORDER BY username;
+    " 2>/dev/null || true)"
+    zivpn_cnt="$(echo "${zivpn_users}" | awk 'NF{n++} END{print n+0}')"
+  fi
+fi
+
+acct_ssh="-"; acct_vmess="-"; acct_vless="-"; acct_trojan="-"
+if [[ -f "${DB_PATH}" ]]; then
+  acct_ssh="$(sqlite3 "${DB_PATH}" "SELECT COUNT(1) FROM account_sshs WHERE UPPER(TRIM(COALESCE(status,'')))='AKTIF';" 2>/dev/null || echo "-")"
+  acct_vmess="$(sqlite3 "${DB_PATH}" "SELECT COUNT(1) FROM account_vmesses WHERE UPPER(TRIM(COALESCE(status,'')))='AKTIF';" 2>/dev/null || echo "-")"
+  acct_vless="$(sqlite3 "${DB_PATH}" "SELECT COUNT(1) FROM account_vlesses WHERE UPPER(TRIM(COALESCE(status,'')))='AKTIF';" 2>/dev/null || echo "-")"
+  acct_trojan="$(sqlite3 "${DB_PATH}" "SELECT COUNT(1) FROM account_trojans WHERE UPPER(TRIM(COALESCE(status,'')))='AKTIF';" 2>/dev/null || echo "-")"
+fi
+
+count_lines() {
+  local data="$1"
+  echo "${data}" | awk 'NF{n++} END{print n+0}'
+}
+
+format_user_rows() {
+  local data="$1" unit="${2:-SESI}"
+  echo "${data}" | awk -v unit="${unit}" '
+    function parse_row(raw, name, val, tmp) {
+      name = raw
+      val = "-"
+      if (raw ~ /\([0-9]+ip\)$/) {
+        tmp = raw
+        sub(/^.*\(/, "", tmp)
+        sub(/ip\)$/, "", tmp)
+        val = tmp
+        sub(/\([0-9]+ip\)$/, "", name)
+      } else if (raw ~ /\([0-9]+\)$/) {
+        tmp = raw
+        sub(/^.*\(/, "", tmp)
+        sub(/\)$/, "", tmp)
+        val = tmp
+        sub(/\([0-9]+\)$/, "", name)
+      }
+      gsub(/[[:space:]]+$/, "", name)
+      if (name == "") name = "-"
+      users[++n] = name
+      vals[n] = val
+    }
+    BEGIN {
+      n = 0
+    }
+    NF {
+      parse_row($0)
+    }
+    END {
+      if (n == 0) {
+        printf "-\n"
+        exit
+      }
+      for (i = 1; i <= n; i++) {
+        printf "%d. %s (%s %s)\n", i, users[i], vals[i], tolower(unit)
+      }
+    }
+  '
+}
+
+# Protokol tanpa akun online tidak ditampilkan, supaya laporan tetap ringkas.
+format_protocol_block() {
+  local proto="$1" cnt="$2" users="$3" unit="${4:-SESI}"
+  if [[ -z "${cnt}" || ! "${cnt}" =~ ^[0-9]+$ || "${cnt}" -le 0 ]]; then
+    return 0
+  fi
+  printf 'ONLINE %s (%s)\n' "${proto}" "${cnt}"
+  format_user_rows "${users}" "${unit}"
+}
+
+online_blocks=""
+append_protocol_block() {
+  local block
+  block="$(format_protocol_block "$@")"
+  if [[ -z "${block}" ]]; then
+    return 0
+  fi
+  if [[ -n "${online_blocks}" ]]; then
+    online_blocks+=$'\n\n'
+  fi
+  online_blocks+="${block}"
+}
+
+online_total_detected="$((ssh_cnt + xray_cnt + udphc_cnt + zivpn_cnt))"
+tmp_online_state="$(mktemp)"
+mkdir -p "$(dirname "${ONLINE_NOTIFY_LIVE_STATE_FILE}")" >/dev/null 2>&1 || true
+{
+  printf 'ONLINE_UPDATED_AT=%s\n' "$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')"
+  printf 'ONLINE_WINDOW_SECONDS=%s\n' "${ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS}"
+  printf 'ONLINE_TOTAL_DETECTED=%s\n' "${online_total_detected}"
+  printf 'ONLINE_SSH_COUNT=%s\n' "${ssh_cnt}"
+  printf 'ONLINE_XRAY_COUNT=%s\n' "${xray_cnt}"
+  printf 'ONLINE_UDPHC_COUNT=%s\n' "${udphc_cnt}"
+  printf 'ONLINE_ZIVPN_COUNT=%s\n' "${zivpn_cnt}"
+} > "${tmp_online_state}"
+chmod 600 "${tmp_online_state}" >/dev/null 2>&1 || true
+mv -f "${tmp_online_state}" "${ONLINE_NOTIFY_LIVE_STATE_FILE}" >/dev/null 2>&1 || true
+
+if [[ "${ONLINE_NOTIFY_STATE_ONLY}" == "1" ]]; then
+  echo "online_total=${online_total_detected} ssh=${ssh_cnt} xray=${xray_cnt} udphc=${udphc_cnt} zivpn=${zivpn_cnt}"
+  exit 0
+fi
+
+append_protocol_block "SSH" "${ssh_cnt}" "${ssh_users}" "SESI"
+append_protocol_block "XRAY" "${xray_cnt}" "${xray_users}" "JARINGAN"
+append_protocol_block "UDPHC" "${udphc_cnt}" "${udphc_users}" "SESI"
+append_protocol_block "ZIVPN" "${zivpn_cnt}" "${zivpn_users}" "IP"
+if [[ -z "${online_blocks}" ]]; then
+  online_blocks="Tidak ada akun yang online saat ini."
+fi
+
+# Bingkai sama dengan notifikasi api.js: judul/bagian bersudut kiri, isi di
+# dalam kutipan Telegram (garisnya menyambung, tidak seperti karakter ┃).
+NOTIFY_BOTTOM="╰━━━━━━━━━━━━━━━━━━━━━━"
+online_blocks_framed=""
+quote_lines=""
+flush_quote() {
+  if [[ -n "${quote_lines}" ]]; then
+    online_blocks_framed+="<blockquote>${quote_lines}</blockquote>"$'\n'
+    quote_lines=""
+  fi
+}
+# Escape sekali untuk seluruh daftar (satu proses sed, bukan per baris).
+while IFS= read -r line || [[ -n "${line}" ]]; do
+  if [[ "${line}" == ONLINE\ * ]]; then
+    flush_quote
+    online_blocks_framed+="┣━━〔 <b>${line}</b> 〕"$'\n'
+  elif [[ -n "${line}" ]]; then
+    [[ -n "${quote_lines}" ]] && quote_lines+=$'\n'
+    quote_lines+="${line}"
+  fi
+done <<< "$(html_escape "${online_blocks}")"
+flush_quote
+msg="╭━━〔 <b>LAPORAN AKUN ONLINE</b> 〕
+<blockquote>Online   : ${online_total_detected} akun
+Interval : tiap ${ONLINE_NOTIFY_INTERVAL_HOURS} jam</blockquote>
+┣━━〔 <b>AKUN AKTIF</b> 〕
+<blockquote>SSH      : ${acct_ssh}
+VMESS    : ${acct_vmess}
+VLESS    : ${acct_vless}
+TROJAN   : ${acct_trojan}</blockquote>
+${online_blocks_framed}${NOTIFY_BOTTOM}
+SC 1FORCR • $(html_escape "${DOMAIN:--}")
+$(TZ=Asia/Jakarta date '+%d-%m-%Y %H:%M WIB')"
+
+if send_tg_report "${msg}"; then
+  mark_online_report_sent
+  echo "[online-notify] laporan online terkirim ke Telegram (${SEND_TG_PARTS} pesan, ${online_total_detected} akun online)."
+else
+  # Jangan tandai terkirim kalau Telegram menolak, supaya cek berikutnya
+  # mencoba lagi dan tidak terkunci diam selama satu interval penuh.
+  mark_online_report_failed
+  echo "[online-notify] gagal kirim notif online ke Telegram: ${SEND_TG_ERROR:-unknown}" >&2
+  exit 1
+fi

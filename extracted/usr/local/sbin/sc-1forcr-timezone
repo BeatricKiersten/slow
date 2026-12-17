@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# SC 1FORCR: zona waktu VPS. Pemakaian:
+#   sc-1forcr-timezone apply [ZONA] [--now-xray]  (ZONA kosong = SERVER_TIMEZONE env)
+#   sc-1forcr-timezone status
+# date_exp akun disimpan sebagai jam lokal tanpa zona. Saat zona berganti,
+# semua date_exp bertanggal+jam digeser sebesar selisih zona supaya waktu
+# habisnya tetap sama (tanpa ini pindah UTC -> WIB membuat akun habis 7 jam
+# lebih cepat). Urutan dipilih supaya tidak ada akun yang sempat terbaca habis
+# lebih awal. Layanan tunnel tidak di-restart; log Xray memakai zona lama sampai
+# Xray restart berikutnya (dijadwalkan 04:00, atau --now-xray).
+set -uo pipefail
+ENV_FILE="/etc/sc-1forcr.env"
+STATE_DIR="/var/lib/sc-1forcr"
+DB_PATH="${DB_PATH:-}"
+if [[ -z "${DB_PATH}" && -f "${ENV_FILE}" ]]; then
+  DB_PATH="$(sed -n 's/^DB_PATH=//p' "${ENV_FILE}" | tail -n1 | tr -d '"')"
+fi
+DB_PATH="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+
+valid_zone() {
+  local z="$1"
+  [[ "${z}" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]] || return 1
+  [[ -f "/usr/share/zoneinfo/${z}" ]]
+}
+
+current_zone() {
+  local z=""
+  if command -v timedatectl >/dev/null 2>&1; then
+    z="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+  fi
+  if [[ -z "${z}" && -L /etc/localtime ]]; then
+    z="$(readlink -f /etc/localtime 2>/dev/null | sed -n 's#^.*/zoneinfo/##p')"
+  fi
+  if [[ -z "${z}" && -f /etc/timezone ]]; then
+    z="$(head -n1 /etc/timezone 2>/dev/null | tr -d '[:space:]')"
+  fi
+  printf '%s' "${z:-Etc/UTC}"
+}
+
+# Offset zona dalam detik untuk waktu sekarang (+0700 -> 25200).
+zone_offset() {
+  local z="$1" o sign h m
+  o="$(TZ="${z}" date +%z 2>/dev/null)" || return 1
+  [[ "${o}" =~ ^([+-])([0-9]{2})([0-9]{2})$ ]] || return 1
+  sign="${BASH_REMATCH[1]}"; h="${BASH_REMATCH[2]}"; m="${BASH_REMATCH[3]}"
+  o=$(( 10#${h} * 3600 + 10#${m} * 60 ))
+  [[ "${sign}" == "-" ]] && o=$(( -o ))
+  printf '%s' "${o}"
+}
+
+env_set() {
+  local key="$1" value="$2"
+  [[ -f "${ENV_FILE}" ]] || return 0
+  if grep -q "^${key}=" "${ENV_FILE}"; then
+    sed -i "s#^${key}=.*#${key}=${value}#" "${ENV_FILE}"
+  else
+    printf '%s=%s\n' "${key}" "${value}" >> "${ENV_FILE}"
+  fi
+}
+
+shift_account_dates() {
+  local delta="$1" t sql=""
+  (( delta == 0 )) && return 0
+  [[ -s "${DB_PATH}" ]] || return 0
+  command -v sqlite3 >/dev/null 2>&1 || return 1
+  mkdir -p "${STATE_DIR}"
+  cp -p "${DB_PATH}" "${STATE_DIR}/db-sebelum-ganti-zona-$(date +%Y%m%d%H%M%S).bak" 2>/dev/null || return 1
+  for t in account_sshs account_vmesses account_vlesses account_trojans; do
+    if sqlite3 "${DB_PATH}" "SELECT 1 FROM sqlite_master WHERE type='table' AND name='${t}';" 2>/dev/null | grep -q 1; then
+      sql+="UPDATE ${t} SET date_exp=strftime('%Y-%m-%d %H:%M:%S', date_exp, '$(printf '%+d' "${delta}") seconds') WHERE date_exp GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]';"
+    fi
+  done
+  [[ -n "${sql}" ]] || return 0
+  sqlite3 -cmd ".timeout 10000" "${DB_PATH}" "BEGIN IMMEDIATE;${sql}COMMIT;" >/dev/null 2>&1
+}
+
+set_system_zone() {
+  local z="$1"
+  if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "${z}" >/dev/null 2>&1; then
+    :
+  else
+    ln -sf "/usr/share/zoneinfo/${z}" /etc/localtime || return 1
+  fi
+  printf '%s\n' "${z}" > /etc/timezone 2>/dev/null || true
+}
+
+restart_time_users() {
+  local u
+  # Proses yang membaca jam lokal saat start. Bukan layanan tunnel.
+  for u in sc-1forcr-api sc-1forcr-botpanel cron rsyslog; do
+    if systemctl is-active --quiet "${u}" 2>/dev/null; then
+      systemctl restart "${u}" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+schedule_xray_restart() {
+  local when
+  systemctl is-active --quiet xray 2>/dev/null || return 0
+  if (( 10#$(date +%H) < 4 )); then when="$(date +%F) 04:00:00"; else when="$(date -d tomorrow +%F) 04:00:00"; fi
+  systemctl stop sc-1forcr-tz-xray.timer >/dev/null 2>&1 || true
+  systemctl reset-failed sc-1forcr-tz-xray.service sc-1forcr-tz-xray.timer >/dev/null 2>&1 || true
+  if systemd-run --quiet --unit sc-1forcr-tz-xray --on-calendar "${when}" /bin/systemctl try-restart xray >/dev/null 2>&1; then
+    echo "Xray dijadwalkan restart ${when} supaya jam log ikut zona baru."
+  fi
+}
+
+cmd_apply() {
+  local want="${1:-}" now_xray="${2:-}" cur old_off new_off delta
+  if [[ -z "${want}" && -f "${ENV_FILE}" ]]; then
+    want="$(sed -n 's/^SERVER_TIMEZONE=//p' "${ENV_FILE}" | tail -n1 | tr -d '"')"
+  fi
+  want="${want:-Asia/Jakarta}"
+  if ! valid_zone "${want}"; then
+    echo "Zona waktu tidak dikenal: ${want}" >&2
+    return 1
+  fi
+  cur="$(current_zone)"
+  env_set SERVER_TIMEZONE "${want}"
+  if [[ "${cur}" == "${want}" ]]; then
+    echo "Zona waktu sudah ${want}."
+    return 0
+  fi
+  old_off="$(zone_offset "${cur}")" || old_off="$(zone_offset Etc/UTC)"
+  new_off="$(zone_offset "${want}")" || return 1
+  delta=$(( new_off - old_off ))
+  # Selisih positif (mis. UTC -> WIB): geser tanggal dulu, baru ganti zona.
+  # Selisih negatif (mis. Singapura -> WIB): ganti zona dan restart API dulu,
+  # baru geser. Keduanya mencegah akun terbaca habis lebih awal di sela proses.
+  if (( delta > 0 )); then
+    shift_account_dates "${delta}" || { echo "Gagal menggeser tanggal expired; zona tidak diganti." >&2; return 1; }
+    set_system_zone "${want}" || return 1
+    restart_time_users
+  else
+    set_system_zone "${want}" || return 1
+    restart_time_users
+    shift_account_dates "${delta}" || echo "Peringatan: tanggal expired belum tergeser ${delta} detik." >&2
+  fi
+  echo "Zona waktu: ${cur} -> ${want} (selisih ${delta} detik, tanggal expired ikut digeser)."
+  if [[ "${now_xray}" == "--now-xray" ]]; then
+    systemctl try-restart xray >/dev/null 2>&1 || true
+  else
+    schedule_xray_restart
+  fi
+  return 0
+}
+
+case "${1:-status}" in
+  apply) shift; cmd_apply "${1:-}" "${2:-}" ;;
+  status)
+    echo "Zona sistem : $(current_zone)"
+    echo "Jam sekarang: $(date '+%F %T %Z')"
+    ;;
+  *) echo "Pemakaian: sc-1forcr-timezone apply [ZONA] [--now-xray] | status" >&2; exit 2 ;;
+esac

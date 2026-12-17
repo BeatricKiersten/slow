@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE="/etc/sc-1forcr.env"
+load_env_file() {
+  local file="$1" line key value
+  [[ -f "${file}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# || "${line}" != *"="* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="$(printf '%s' "${key}" | tr -d '[:space:]')"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "${#value}" -ge 2 ]]; then
+      if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+        value="${value:1:${#value}-2}"
+      elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+        value="${value:1:${#value}-2}"
+      fi
+    fi
+    printf -v "${key}" '%s' "${value}"
+    export "${key}"
+  done < "${file}"
+}
+load_env_file "${ENV_FILE}"
+
+AUTO_REBOOT_ENABLE="${AUTO_REBOOT_ENABLE:-0}"
+AUTO_REBOOT_SCHEDULE_MODE="$(echo "${AUTO_REBOOT_SCHEDULE_MODE:-interval}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+AUTO_REBOOT_WIB_HOUR="$(echo "${AUTO_REBOOT_WIB_HOUR:-3}" | tr -cd '0-9')"
+[[ -n "${AUTO_REBOOT_WIB_HOUR}" ]] && AUTO_REBOOT_WIB_HOUR="$((10#${AUTO_REBOOT_WIB_HOUR}))"
+[[ "${AUTO_REBOOT_ENABLE}" == "1" ]] || exit 0
+case "${AUTO_REBOOT_SCHEDULE_MODE}" in
+  daily|daily_wib|wib) AUTO_REBOOT_SCHEDULE_MODE="daily_wib" ;;
+  *) AUTO_REBOOT_SCHEDULE_MODE="interval" ;;
+esac
+[[ -z "${AUTO_REBOOT_WIB_HOUR}" || "${AUTO_REBOOT_WIB_HOUR}" -gt 23 ]] && AUTO_REBOOT_WIB_HOUR="3"
+
+if [[ "${AUTO_REBOOT_SCHEDULE_MODE}" == "daily_wib" ]]; then
+  wib_now="$(TZ=Asia/Jakarta date +%H)"
+  wib_date="$(TZ=Asia/Jakarta date +%F)"
+  target_hour="$(printf "%02d" "${AUTO_REBOOT_WIB_HOUR}")"
+  stamp_file="/var/lib/sc-1forcr/last-auto-reboot-date"
+  mkdir -p /var/lib/sc-1forcr >/dev/null 2>&1 || true
+  [[ "${wib_now}" == "${target_hour}" ]] || exit 0
+  [[ "$(cat "${stamp_file}" 2>/dev/null || true)" == "${wib_date}" ]] && exit 0
+  uptime_sec="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
+  # Cegah loop reboot kalau timer ikut terpanggil tepat setelah boot.
+  [[ "${uptime_sec}" -lt 600 ]] && exit 0
+  printf '%s\n' "${wib_date}" > "${stamp_file}" 2>/dev/null || true
+fi
+
+logger -t sc-1forcr "Auto reboot timer triggered (${AUTO_REBOOT_SCHEDULE_MODE})."
+sync
+sleep 2
+/usr/bin/systemctl reboot

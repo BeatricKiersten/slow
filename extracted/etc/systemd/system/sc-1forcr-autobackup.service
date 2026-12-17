@@ -1,0 +1,13 @@
+[Unit]
+Description=SC 1FORCR Auto Backup and Send Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-auto-backup scheduled
+NoNewPrivileges=true
+PrivateTmp=true
+Nice=10
+CPUQuota=50%
+MemoryMax=192M

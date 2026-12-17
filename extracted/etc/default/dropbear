@@ -1,0 +1,5 @@
+NO_START=0
+DROPBEAR_PORT=${main_port}
+DROPBEAR_EXTRA_ARGS="${dropbear_args} -p ${alt_port}"
+DROPBEAR_BANNER="${banner_file}"
+DROPBEAR_RECEIVE_WINDOW=65536

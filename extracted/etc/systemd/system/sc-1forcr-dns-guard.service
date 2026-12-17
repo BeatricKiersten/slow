@@ -1,0 +1,8 @@
+[Unit]
+Description=SC 1FORCR DNS Resolver Guard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-dns-guard

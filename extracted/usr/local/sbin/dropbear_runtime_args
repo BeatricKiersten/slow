@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -f /etc/sc-1forcr.env ]]; then
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# || "${line}" != *"="* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="$(printf '%s' "${key}" | tr -d '[:space:]')"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "${#value}" -ge 2 ]]; then
+      if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+        value="${value:1:${#value}-2}"
+      elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+        value="${value:1:${#value}-2}"
+      fi
+    fi
+    printf -v "${key}" '%s' "${value}"
+    export "${key}"
+  done < /etc/sc-1forcr.env
+fi
+keepalive="$(echo "${DROPBEAR_KEEPALIVE_SECONDS:-30}" | tr -cd '0-9')"
+idle="$(echo "${DROPBEAR_IDLE_TIMEOUT_SECONDS:-18000}" | tr -cd '0-9')"
+[[ -z "${keepalive}" || "${keepalive}" -gt 3600 ]] && keepalive="30"
+[[ -z "${idle}" || "${idle}" -gt 86400 ]] && idle="18000"
+case "${idle}" in 0|300|3600) idle="18000" ;; esac
+# -w: tolak login root (admin lewat sshd); -k: tolak remote port forwarding.
+printf -- '-w -k -K %s -I %s' "${keepalive}" "${idle}"

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run SC 1FORCR Resource Capacity Analyzer every ${interval} minutes
+
+[Timer]
+OnActiveSec=2m
+OnUnitInactiveSec=${interval}min
+AccuracySec=30s
+RandomizedDelaySec=15s
+Persistent=false
+Unit=sc-1forcr-capacity-tune.service
+
+[Install]
+WantedBy=timers.target

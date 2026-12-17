@@ -1,0 +1,10 @@
+/var/log/xray/*.log {
+  daily
+  maxsize 50M
+  rotate 7
+  compress
+  delaycompress
+  missingok
+  notifempty
+  copytruncate
+}

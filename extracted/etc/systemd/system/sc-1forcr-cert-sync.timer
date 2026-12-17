@@ -1,0 +1,12 @@
+[Unit]
+Description=Run SC 1FORCR TLS Certificate Sync every 12 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=12h
+RandomizedDelaySec=20min
+Persistent=false
+Unit=sc-1forcr-cert-sync.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,430 @@
+#!/usr/bin/env bash
+# ON/OFF layanan SC 1FORCR (menu ON/OFF LAYANAN).
+#
+# Layanan dimatikan dengan menolak trafiknya di iptables, bukan dengan
+# stop/mask service systemd. Watchdog, update, dan restart chain tetap melihat
+# semua service sehat sehingga tidak ada yang menyalakannya lagi, dan layanan
+# lain tidak ikut terputus:
+# - ssh    : 127.0.0.1:2082 (sshws: SSH-WS dan SSL/CONNECT lewat HAProxy/nginx),
+#            port Dropbear publik, dan port listen SlowDNS (kalau aktif).
+#            Port sshd (22) tidak pernah ditutup supaya admin tetap bisa masuk.
+# - vmess/vless/trojan : port inbound Xray lokal (ws, grpc, httpupgrade,
+#            xhttp) yang dituju nginx. Xray tidak direstart.
+# - udp    : port listen ZIVPN/UDP Custom.
+# - xhttp  : bukan gerbang firewall. XRAY_XHTTP_ENABLE menambah/menghapus
+#            inbound, jadi Xray direstart sekali lewat API.
+# Semua layanan ON berarti tidak ada rule sama sekali.
+set -euo pipefail
+
+SC_ENV="/etc/sc-1forcr.env"
+XRAY_CONF="/usr/local/etc/xray/config.json"
+LOCK_FILE="/run/sc-1forcr-service-gate.lock"
+CHAIN_OUT="SC1FORCR_SVC_OUT"
+CHAIN_IN="SC1FORCR_SVC_IN"
+SERVICES=(ssh vmess vless trojan udp xhttp)
+SSHWS_PORT="2082"
+VMESS_PORTS="10001,11001,10004"
+VLESS_PORTS="10002,11002,10005,12002"
+TROJAN_PORTS="10003,11003,10006"
+RULES_OUT=()
+RULES_IN=()
+
+die() { echo "Gagal: $*" >&2; exit 1; }
+
+acquire_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  exec 9>"${LOCK_FILE}"
+  flock -w 60 9 || die "proses lain sedang mengubah status layanan"
+}
+
+app_env_path() {
+  local dir
+  dir="$(systemctl show sc-1forcr-api -p WorkingDirectory --value 2>/dev/null || true)"
+  if [[ -n "${dir}" && -f "${dir}/.env" ]]; then
+    echo "${dir}/.env"
+    return 0
+  fi
+  for dir in /opt/sc-1forcr /opt/potato-compat; do
+    if [[ -f "${dir}/.env" ]]; then
+      echo "${dir}/.env"
+      return 0
+    fi
+  done
+  echo ""
+}
+
+env_get() {
+  local file="$1" key="$2"
+  [[ -n "${file}" && -r "${file}" ]] || return 0
+  sed -n "s/^${key}=//p" "${file}" | tail -n1 | tr -d "\r\"'[:space:]"
+}
+
+set_env_value() {
+  local file="$1" key="$2" value="$3" tmp
+  [[ -n "${file}" ]] || return 0
+  mkdir -p "$(dirname "${file}")"
+  [[ -f "${file}" ]] || : > "${file}"
+  tmp="$(mktemp "$(dirname "${file}")/.sc-service-gate-env.XXXXXX")"
+  awk -F= -v key="${key}" -v value="${value}" '
+    BEGIN { done=0 }
+    $1==key { if (!done) print key "=" value; done=1; next }
+    { print }
+    END { if (!done) print key "=" value }
+  ' "${file}" > "${tmp}"
+  chmod --reference="${file}" "${tmp}" 2>/dev/null || chmod 600 "${tmp}"
+  chown --reference="${file}" "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${file}"
+}
+
+write_flag() {
+  local key="$1" value="$2"
+  set_env_value "${SC_ENV}" "${key}" "${value}"
+  set_env_value "$(app_env_path)" "${key}" "${value}"
+}
+
+flag_on() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
+service_key() {
+  case "$1" in
+    ssh) echo "SERVICE_SSH_ENABLE" ;;
+    vmess) echo "SERVICE_VMESS_ENABLE" ;;
+    vless) echo "SERVICE_VLESS_ENABLE" ;;
+    trojan) echo "SERVICE_TROJAN_ENABLE" ;;
+    udp) echo "SERVICE_UDP_ENABLE" ;;
+    xhttp) echo "XRAY_XHTTP_ENABLE" ;;
+    *) return 1 ;;
+  esac
+}
+
+service_enabled() {
+  local key value
+  key="$(service_key "$1")" || return 1
+  value="$(env_get "${SC_ENV}" "${key}")"
+  if [[ -z "${value}" ]]; then
+    if [[ "$1" == "xhttp" ]]; then value="0"; else value="1"; fi
+  fi
+  flag_on "${value}"
+}
+
+listen_ports_of() {
+  local out
+  out="$(ss -H -lntp 2>/dev/null || true)"
+  awk -v proc="\"$1\"" 'index($0, proc) { a=$4; sub(/^.*:/, "", a); print a }' <<< "${out}"
+}
+
+tcp_listening() {
+  local out
+  out="$(ss -H -lnt 2>/dev/null || true)"
+  awk -v want="$1" '{ a=$4; sub(/^.*:/, "", a); if (a == want) f=1 } END { exit(f ? 0 : 1) }' <<< "${out}"
+}
+
+# stdin: satu port per baris. Hasil: "a,b,c" urut, unik, valid, tanpa port
+# yang dilindungi ($1, dipisah spasi).
+join_ports() {
+  sort -n | awk -v prot=" $1 " '
+    /^[0-9]+$/ && $1 >= 1 && $1 <= 65535 && index(prot, " " $1 " ") == 0 && !seen[$1]++ {
+      out = out (out == "" ? "" : ",") $1
+    }
+    END { print out }'
+}
+
+# DROPBEAR_PORT=22 atau salah konfigurasi lain tidak boleh mengunci admin
+# dari VPS, jadi port yang dipakai sshd selalu dikecualikan.
+dropbear_ports() {
+  local app_env main alt protected
+  app_env="$(app_env_path)"
+  main="$(env_get "${SC_ENV}" DROPBEAR_PORT)"
+  alt="$(env_get "${app_env}" DROPBEAR_ALT_PORT)"
+  protected="22 $(listen_ports_of sshd | tr '\n' ' ')"
+  {
+    printf '%s\n%s\n' "${main:-109}" "${alt:-143}"
+    listen_ports_of dropbear
+  } | join_ports "${protected}"
+}
+
+udp_ports() {
+  local f p found=""
+  for f in /etc/zivpn/config.json /root/udp/config.json; do
+    [[ -r "${f}" ]] || continue
+    p="$(sed -n 's/.*"listen"[[:space:]]*:[[:space:]]*"[^"]*:\([0-9][0-9]*\)".*/\1/p' "${f}" | head -n1)"
+    if [[ -n "${p}" ]]; then found+="${p}"$'\n'; fi
+  done
+  if [[ -z "${found}" ]]; then found="5667"$'\n'; fi
+  printf '%s' "${found}" | join_ports "53 67 68 123"
+}
+
+# SlowDNS membawa sesi SSH, jadi ikut tertutup saat SSH OFF. UDP 53 publik
+# dialihkan ke port listen dnstt sebelum INPUT, jadi port itu yang ditolak.
+slowdns_port() {
+  local f="${SLOWDNS_STATE_FILE:-/var/lib/sc-1forcr/slowdns.state}" port
+  [[ -r "${f}" ]] || return 0
+  [[ "$(sed -n 's/^ENABLED=//p' "${f}" | tail -n1)" == "1" ]] || return 0
+  # Port dipakai bersama SlowDNS Xray (sc-fast12): jangan ditutup. Jalur SSH
+  # ditolak dnstt sendiri lewat ROUTE_SSH=0 di file state, tanpa restart.
+  if [[ "$(sed -n 's/^ROUTE_XRAY=//p' "${f}" | tail -n1)" == "1" ]]; then
+    return 0
+  fi
+  port="$(sed -n 's/^LISTEN=//p' "${f}" | tail -n1 | tr -cd '0-9')"
+  printf '%s' "${port}" | join_ports "53 67 68 123"
+}
+
+# Bind langsung SlowDNS (V.1FSC.136): query ke IP:53 tidak lewat REDIRECT, jadi
+# tidak tertutup oleh rule port listen. Yang ditolak hanya query UDP 53 yang
+# di-NOTRACK helper SlowDNS (UNTRACKED), bukan DNS lain di VPS.
+slowdns_direct_active() {
+  local f="${SLOWDNS_STATE_FILE:-/var/lib/sc-1forcr/slowdns.state}"
+  [[ -r "${f}" ]] || return 1
+  [[ "$(sed -n 's/^ENABLED=//p' "${f}" | tail -n1)" == "1" ]] || return 1
+  [[ "$(sed -n 's/^ROUTE_XRAY=//p' "${f}" | tail -n1)" != "1" ]] || return 1
+  [[ -n "$(sed -n 's/^DIRECT=//p' "${f}" | tail -n1 | tr -cd '0-9.,')" ]]
+}
+
+xray_rule() {
+  printf -- '-o lo -p tcp -d 127.0.0.1 -m multiport --dports %s -m comment --comment sc-svc-%s -j REJECT --reject-with tcp-reset' "$2" "$1"
+}
+
+# Nama komentar hanya [a-z0-9-] supaya iptables -S mencetaknya tanpa kutip.
+build_rules() {
+  local ports
+  RULES_OUT=()
+  RULES_IN=()
+  if ! service_enabled ssh; then
+    RULES_OUT+=("-o lo -p tcp -d 127.0.0.1 --dport ${SSHWS_PORT} -m comment --comment sc-svc-ssh -j REJECT --reject-with tcp-reset")
+    ports="$(dropbear_ports)"
+    if [[ -n "${ports}" ]]; then
+      RULES_IN+=("! -i lo -p tcp -m multiport --dports ${ports} -m comment --comment sc-svc-ssh -j REJECT --reject-with tcp-reset")
+    fi
+    ports="$(slowdns_port)"
+    if [[ -n "${ports}" ]]; then
+      RULES_IN+=("! -i lo -p udp -m multiport --dports ${ports} -m comment --comment sc-svc-ssh -j DROP")
+    fi
+    if slowdns_direct_active; then
+      RULES_IN+=("! -i lo -p udp -m udp --dport 53 -m conntrack --ctstate UNTRACKED -m comment --comment sc-svc-ssh -j DROP")
+    fi
+  fi
+  if ! service_enabled vmess; then RULES_OUT+=("$(xray_rule vmess "${VMESS_PORTS}")"); fi
+  if ! service_enabled vless; then RULES_OUT+=("$(xray_rule vless "${VLESS_PORTS}")"); fi
+  if ! service_enabled trojan; then RULES_OUT+=("$(xray_rule trojan "${TROJAN_PORTS}")"); fi
+  if ! service_enabled udp; then
+    ports="$(udp_ports)"
+    if [[ -n "${ports}" ]]; then
+      RULES_IN+=("! -i lo -p udp -m multiport --dports ${ports} -m comment --comment sc-svc-udp -j DROP")
+    fi
+  fi
+}
+
+remove_chain() {
+  local ipt="$1" parent="$2" chain="$3"
+  "${ipt}" -w 10 -S "${chain}" >/dev/null 2>&1 || return 0
+  while "${ipt}" -w 10 -D "${parent}" -j "${chain}" >/dev/null 2>&1; do :; done
+  "${ipt}" -w 10 -F "${chain}" >/dev/null 2>&1 || true
+  "${ipt}" -w 10 -X "${chain}" >/dev/null 2>&1 || true
+}
+
+# Rule lain (loop guard SSHWS, ACCEPT 80/443/109/143, ESTABLISHED) disisipkan
+# di puncak chain. Gerbang harus di atas semuanya supaya sesi yang sudah
+# tersambung juga terputus, jadi posisinya dicek tiap kali apply.
+ensure_jump_first() {
+  local ipt="$1" parent="$2" chain="$3" first
+  first="$("${ipt}" -w 10 -S "${parent}" 2>/dev/null | sed -n '2p' || true)"
+  [[ "${first}" == "-A ${parent} -j ${chain}" ]] && return 0
+  while "${ipt}" -w 10 -D "${parent}" -j "${chain}" >/dev/null 2>&1; do :; done
+  "${ipt}" -w 10 -I "${parent}" 1 -j "${chain}" || return 1
+}
+
+# sync_chain <iptables|ip6tables> <INPUT|OUTPUT> <chain> [spec...]
+# Chain dibangun ulang hanya kalau tanda tangan isinya berubah, jadi apply
+# berkala dari watchdog tidak membuka celah tanpa rule.
+sync_chain() {
+  local ipt="$1" parent="$2" chain="$3" sig current spec
+  shift 3
+  if (( $# == 0 )); then
+    remove_chain "${ipt}" "${parent}" "${chain}"
+    return 0
+  fi
+  sig="sc-svc-sig-$(printf '%s\n' "$@" | cksum | awk '{print $1}')"
+  current="$("${ipt}" -w 10 -S "${chain}" 2>/dev/null || true)"
+  if [[ "${current}" != *"${sig}"* ]]; then
+    if [[ -z "${current}" ]]; then
+      "${ipt}" -w 10 -N "${chain}" || return 1
+    fi
+    "${ipt}" -w 10 -F "${chain}" || return 1
+    for spec in "$@"; do
+      # shellcheck disable=SC2086
+      "${ipt}" -w 10 -A "${chain}" ${spec} || return 1
+    done
+    "${ipt}" -w 10 -A "${chain}" -m comment --comment "${sig}" -j RETURN || return 1
+  fi
+  ensure_jump_first "${ipt}" "${parent}" "${chain}" || return 1
+}
+
+cmd_apply() {
+  build_rules
+  if ! command -v iptables >/dev/null 2>&1; then
+    if (( ${#RULES_OUT[@]} + ${#RULES_IN[@]} > 0 )); then
+      echo "Gagal: iptables tidak tersedia; layanan yang OFF belum bisa ditutup." >&2
+      return 1
+    fi
+    return 0
+  fi
+  sync_chain iptables OUTPUT "${CHAIN_OUT}" ${RULES_OUT[@]+"${RULES_OUT[@]}"} || return 1
+  sync_chain iptables INPUT "${CHAIN_IN}" ${RULES_IN[@]+"${RULES_IN[@]}"} || return 1
+  # VPS dengan IPv6 mati di kernel tidak punya tabel ip6tables; lewati saja.
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -w 10 -S INPUT >/dev/null 2>&1; then
+    if ! sync_chain ip6tables INPUT "${CHAIN_IN}" ${RULES_IN[@]+"${RULES_IN[@]}"}; then
+      echo "Peringatan: rule IPv6 layanan belum terpasang." >&2
+    fi
+  fi
+  return 0
+}
+
+persist_rules() {
+  if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+  fi
+}
+
+xray_bin() {
+  local bin
+  for bin in /usr/local/bin/xray /usr/bin/xray "$(command -v xray 2>/dev/null || true)"; do
+    if [[ -n "${bin}" && -x "${bin}" ]]; then
+      echo "${bin}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Xray menentukan format config dari ekstensi file, jadi file uji wajib
+# berakhiran .json (tanpa itu "run -test" selalu gagal).
+xray_supports_xhttp() {
+  local bin dir ok=1
+  bin="$(xray_bin)" || return 1
+  dir="$(mktemp -d /tmp/sc-xhttp-test.XXXXXX)"
+  printf '%s\n' '{"inbounds":[{"listen":"127.0.0.1","port":12002,"protocol":"vless","settings":{"clients":[{"id":"00000000-0000-4000-8000-000000000000"}],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"path":"/xhvless","scMaxBufferedPosts":16}}}],"outbounds":[{"protocol":"freedom"}]}' > "${dir}/config.json"
+  if "${bin}" run -test -config "${dir}/config.json" >/dev/null 2>&1; then ok=0; fi
+  rm -rf "${dir}"
+  return "${ok}"
+}
+
+xhttp_in_config() {
+  [[ -r "${XRAY_CONF}" ]] && grep -qF '"vless-xhttp"' "${XRAY_CONF}"
+}
+
+# XHTTP mengubah daftar inbound dan Xray tidak punya reload. Restart API
+# membaca .env baru, lalu sinkronisasi saat start merender config dan
+# me-restart Xray sekali. Ditunggu sampai Xray benar-benar memuatnya.
+reload_xray_structure() {
+  local want="$1" i
+  systemctl restart sc-1forcr-api >/dev/null 2>&1 || return 1
+  for i in $(seq 1 45); do
+    sleep 1
+    systemctl is-active --quiet xray 2>/dev/null || continue
+    tcp_listening 10001 || continue
+    if [[ "${want}" == "1" ]]; then
+      if xhttp_in_config && tcp_listening 12002; then return 0; fi
+    else
+      if ! xhttp_in_config && ! tcp_listening 12002; then return 0; fi
+    fi
+  done
+  return 1
+}
+
+set_xhttp() {
+  local value="$1" previous="$2"
+  if [[ "${value}" == "${previous}" ]]; then
+    echo "XHTTP sudah $([[ "${value}" == "1" ]] && echo ON || echo OFF)."
+    return 0
+  fi
+  if [[ "${value}" == "1" ]] && ! xray_supports_xhttp; then
+    die "binary Xray belum mendukung XHTTP (xray run -test menolak config); update Xray dulu"
+  fi
+  write_flag XRAY_XHTTP_ENABLE "${value}"
+  if reload_xray_structure "${value}"; then
+    echo "XHTTP sekarang $([[ "${value}" == "1" ]] && echo ON || echo OFF)."
+    return 0
+  fi
+  write_flag XRAY_XHTTP_ENABLE "${previous}"
+  reload_xray_structure "${previous}" || true
+  die "Xray tidak sehat setelah XHTTP diubah; pengaturan dikembalikan ke semula"
+}
+
+# Jalur SlowDNS SSH/Xray mengikuti saklar layanan. Helper menulis ROUTE_* ke
+# file state (dibaca dnstt tanpa restart) sebelum rule gerbang disusun, jadi
+# keputusan menutup port SlowDNS memakai status jalur terbaru. Helper apply
+# tidak memanggil gerbang, jadi tidak ada putaran saling panggil.
+slowdns_routes_apply() {
+  local bin="${SERVICE_GATE_SLOWDNS_BIN:-/usr/local/sbin/sc-1forcr-slowdns}"
+  if [[ -x "${bin}" ]]; then
+    "${bin}" apply >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+cmd_set() {
+  local svc="${1:-}" want="${2:-}" key value previous
+  key="$(service_key "${svc}")" || die "layanan tidak dikenal: ${svc:-kosong} (pilih: ${SERVICES[*]})"
+  case "$(printf '%s' "${want}" | tr '[:upper:]' '[:lower:]')" in
+    on|1|enable) value="1" ;;
+    off|0|disable) value="0" ;;
+    *) die "status harus on atau off" ;;
+  esac
+  if service_enabled "${svc}"; then previous="1"; else previous="0"; fi
+  if [[ "${svc}" == "xhttp" ]]; then
+    set_xhttp "${value}" "${previous}"
+    return 0
+  fi
+  if [[ "${value}" == "0" ]] && ! command -v iptables >/dev/null 2>&1; then
+    die "iptables tidak tersedia, layanan tidak bisa ditutup"
+  fi
+  write_flag "${key}" "${value}"
+  slowdns_routes_apply
+  if ! cmd_apply; then
+    write_flag "${key}" "${previous}"
+    slowdns_routes_apply
+    cmd_apply || true
+    die "rule iptables gagal dipasang; status ${svc} dikembalikan"
+  fi
+  persist_rules
+  echo "Layanan ${svc} sekarang $([[ "${value}" == "1" ]] && echo ON || echo OFF)."
+}
+
+# Satu baris per layanan: "<nama> <ON|OFF> <detail>". Detail untuk layanan
+# OFF: TERPASANG/BELUM (rule benar-benar aktif); untuk xhttp: INBOUND/-.
+cmd_status() {
+  local svc state detail rules parent chain
+  rules=""
+  if command -v iptables >/dev/null 2>&1; then
+    rules="$(iptables -w 10 -S 2>/dev/null || true)"
+  fi
+  for svc in "${SERVICES[@]}"; do
+    if service_enabled "${svc}"; then state="ON"; else state="OFF"; fi
+    detail="-"
+    if [[ "${svc}" == "xhttp" ]]; then
+      if xhttp_in_config; then detail="INBOUND"; fi
+    elif [[ "${state}" == "OFF" ]]; then
+      if [[ "${svc}" == "udp" ]]; then parent="INPUT"; chain="${CHAIN_IN}"; else parent="OUTPUT"; chain="${CHAIN_OUT}"; fi
+      if [[ "${rules}" == *"sc-svc-${svc}"* && "${rules}" == *"-A ${parent} -j ${chain}"* ]]; then
+        detail="TERPASANG"
+      else
+        detail="BELUM"
+      fi
+    fi
+    printf '%s %s %s\n' "${svc}" "${state}" "${detail}"
+  done
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  apply) acquire_lock; cmd_apply ;;
+  set) acquire_lock; cmd_set "${2:-}" "${3:-}" ;;
+  *)
+    echo "Usage: sc-1forcr-service-gate {status|apply|set <ssh|vmess|vless|trojan|udp|xhttp> <on|off>}"
+    exit 1
+    ;;
+esac

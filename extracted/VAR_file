@@ -1,0 +1,4 @@
+# SC 1FORCR (V.1FSC.159): latensi rendah ke HP seluler. TCP_BBR_ENABLE=0 = mati.
+net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_slow_start_after_idle=0
+net.ipv4.tcp_notsent_lowat=131072

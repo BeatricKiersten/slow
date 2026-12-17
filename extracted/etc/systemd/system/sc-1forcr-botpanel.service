@@ -1,0 +1,28 @@
+[Unit]
+Description=SC 1FORCR Bot Panel (bot Telegram jualan akun)
+After=network-online.target sc-1forcr-api.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+EnvironmentFile=${APP_DIR}/.env
+Environment=NODE_ENV=production
+Environment=UV_THREADPOOL_SIZE=2
+Environment=BOT_PANEL_DB=/var/lib/sc-1forcr-botpanel/bot-panel.db
+ExecStart=/usr/bin/node --max-old-space-size=64 ${APP_DIR}/bot-panel.js
+Restart=on-failure
+RestartSec=10
+DynamicUser=yes
+StateDirectory=sc-1forcr-botpanel
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+TasksMax=64
+MemoryMax=${BOT_PANEL_MEMORY_MAX}
+Nice=5
+CPUQuota=40%
+
+[Install]
+WantedBy=multi-user.target

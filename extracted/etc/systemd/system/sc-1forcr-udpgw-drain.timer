@@ -1,0 +1,13 @@
+[Unit]
+Description=Drain unused SC 1FORCR UDPGW alias processes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=10s
+RandomizedDelaySec=5s
+Persistent=false
+Unit=sc-1forcr-udpgw-drain.service
+
+[Install]
+WantedBy=timers.target

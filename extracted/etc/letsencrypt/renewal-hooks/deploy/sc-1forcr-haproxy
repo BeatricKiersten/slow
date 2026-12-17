@@ -1,0 +1,4 @@
+#!/bin/sh
+# Dipasang SC 1FORCR. certbot menjalankan hook ini setiap kali renew berhasil,
+# supaya pem HAProxy langsung dibangun ulang dan cert baru disajikan di 443.
+exec /usr/local/sbin/sc-1forcr-cert-sync sync

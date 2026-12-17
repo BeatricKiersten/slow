@@ -1,0 +1,13 @@
+[Unit]
+Description=SC 1FORCR UDPGW local port alias
+After=network.target
+Before=sc-1forcr-sshws.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-udpgw-alias apply-or-fallback
+ExecStop=/usr/local/sbin/sc-1forcr-udpgw-alias clear
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

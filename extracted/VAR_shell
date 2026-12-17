@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+trap 'exit 0' HUP INT TERM
+
+# Beberapa client tunnel HTTP Custom membuka session shell selain port-forward.
+# Shell ini tidak menjalankan command user, hanya menjaga session tetap hidup
+# supaya port-forward tidak EOF setelah banner/login.
+while true; do
+  sleep 86400 &
+  wait "$!" || true
+done

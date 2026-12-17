@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -f /var/lib/sc-1forcr/pending-install.env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source /var/lib/sc-1forcr/pending-install.env
+  set +a
+fi
+if [[ -x /var/lib/sc-1forcr/pending-install.sh ]]; then
+  exec bash /var/lib/sc-1forcr/pending-install.sh "$@"
+fi
+if [[ -f /var/lib/sc-1forcr/pending-op.env ]]; then
+  # shellcheck disable=SC1091
+  source /var/lib/sc-1forcr/pending-op.env >/dev/null 2>&1 || true
+  if [[ "${PENDING_TYPE:-}" == "install" && -n "${PENDING_CMD:-}" ]]; then
+    if [[ "${PENDING_CMD}" != "/usr/local/sbin/lanjut-install" ]]; then
+      exec bash -lc "${PENDING_CMD}" "$@"
+    fi
+  fi
+fi
+echo "Tidak ada pending install yang bisa dilanjutkan."
+exit 1

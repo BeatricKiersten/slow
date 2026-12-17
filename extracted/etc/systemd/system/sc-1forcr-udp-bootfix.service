@@ -1,0 +1,12 @@
+[Unit]
+Description=SC 1FORCR UDP Boot Fix
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-udp-bootfix
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

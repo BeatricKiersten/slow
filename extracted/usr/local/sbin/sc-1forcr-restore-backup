@@ -1,0 +1,922 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Jalankan sebagai root."
+  exit 1
+fi
+exec 9>/run/sc-1forcr-account-restore.lock
+flock -n 9 || { echo "Restore lain masih berjalan."; exit 1; }
+
+backup_file="${1:-}"
+# Opsional: API menulis ringkasan hasil restore (JSON) ke file ini supaya web
+# dan bot bisa menampilkan apa yang benar-benar dipulihkan.
+summary_file="${2:-}"
+if [[ -z "${backup_file}" || ! -f "${backup_file}" ]]; then
+  echo "Usage: sc-1forcr-restore-backup /path/backup.json [ringkasan.json]"
+  exit 1
+fi
+
+if ! jq -e '.data' "${backup_file}" >/dev/null 2>&1; then
+  echo "File backup bukan JSON akun yang valid."
+  exit 1
+fi
+
+load_env_file() {
+  local file="$1" line key value
+  [[ -f "${file}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" || "${line}" =~ ^[[:space:]]*# || "${line}" != *"="* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="$(printf '%s' "${key}" | tr -d '[:space:]')"
+    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "${#value}" -ge 2 ]]; then
+      if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+        value="${value:1:${#value}-2}"
+      elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+        value="${value:1:${#value}-2}"
+      fi
+    fi
+    printf -v "${key}" '%s' "${value}"
+    export "${key}"
+  done < "${file}"
+}
+load_env_file /etc/sc-1forcr.env
+DB_PATH="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+mkdir -p "$(dirname "${DB_PATH}")"
+
+sqlite3 "${DB_PATH}" <<'SQL'
+CREATE TABLE IF NOT EXISTS account_sshs (
+  username TEXT PRIMARY KEY,
+  password TEXT,
+  date_exp TEXT,
+  status TEXT DEFAULT 'AKTIF',
+  quota INTEGER DEFAULT 0,
+  limitip INTEGER DEFAULT 0,
+  owner_telegram_id INTEGER,
+  owner_telegram_chat_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS account_vmesses (
+  username TEXT PRIMARY KEY,
+  uuid TEXT,
+  date_exp TEXT,
+  status TEXT DEFAULT 'AKTIF',
+  quota INTEGER DEFAULT 0,
+  limitip INTEGER DEFAULT 0,
+  owner_telegram_id INTEGER,
+  owner_telegram_chat_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS account_vlesses (
+  username TEXT PRIMARY KEY,
+  uuid TEXT,
+  date_exp TEXT,
+  status TEXT DEFAULT 'AKTIF',
+  quota INTEGER DEFAULT 0,
+  limitip INTEGER DEFAULT 0,
+  owner_telegram_id INTEGER,
+  owner_telegram_chat_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS account_trojans (
+  username TEXT PRIMARY KEY,
+  password TEXT,
+  date_exp TEXT,
+  status TEXT DEFAULT 'AKTIF',
+  quota INTEGER DEFAULT 0,
+  limitip INTEGER DEFAULT 0,
+  owner_telegram_id INTEGER,
+  owner_telegram_chat_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS account_quota_usage (
+  account_type TEXT NOT NULL,
+  username TEXT NOT NULL,
+  used_bytes INTEGER DEFAULT 0,
+  last_counter_bytes INTEGER DEFAULT 0,
+  updated_at INTEGER DEFAULT (strftime('%s','now')),
+  PRIMARY KEY (account_type, username)
+);
+CREATE TABLE IF NOT EXISTS account_quota_locks (
+  account_type TEXT NOT NULL,
+  username TEXT NOT NULL,
+  quota_bytes INTEGER DEFAULT 0,
+  used_bytes INTEGER DEFAULT 0,
+  locked_at INTEGER DEFAULT (strftime('%s','now')),
+  PRIMARY KEY (account_type, username)
+);
+SQL
+
+restore_auto_backup_initial_delay_seconds() {
+  local interval_min="${1:-120}" interval_sec now_epoch last_epoch delta remaining
+  interval_min="$(printf '%s' "${interval_min}" | tr -cd '0-9')"
+  [[ -z "${interval_min}" || "${interval_min}" -lt 1 ]] && interval_min="120"
+  interval_sec="$(( interval_min * 60 ))"
+  now_epoch="$(date +%s)"
+  last_epoch="$(cat /var/lib/sc-1forcr/last-auto-backup-epoch 2>/dev/null || true)"
+  remaining="300"
+  if [[ "${last_epoch}" =~ ^[0-9]+$ ]]; then
+    delta="$(( now_epoch - last_epoch ))"
+    if (( delta >= 0 && delta < interval_sec )); then
+      remaining="$(( interval_sec - delta ))"
+    else
+      remaining="60"
+    fi
+  fi
+  (( remaining < 60 )) && remaining="60"
+  (( remaining > interval_sec )) && remaining="${interval_sec}"
+  printf '%s\n' "${remaining}"
+}
+
+apply_restored_runtime_units() {
+  local iplimit_interval backup_enable backup_mode backup_interval backup_wib_hour backup_initial_delay_sec
+  local auto_reboot_enable auto_reboot_interval auto_reboot_mode auto_reboot_wib_hour pull_enable pull_interval notify_enable notify_interval
+
+  load_env_file /etc/sc-1forcr.env
+
+  iplimit_interval="$(echo "${IPLIMIT_CHECK_INTERVAL_MINUTES:-5}" | tr -cd '0-9')"
+  [[ -z "${iplimit_interval}" || "${iplimit_interval}" -lt 1 || "${iplimit_interval}" -gt 1440 ]] && iplimit_interval="5"
+  cat > /etc/systemd/system/sc-1forcr-iplimit.timer <<EOF_TIMER
+[Unit]
+Description=Run SC 1FORCR IP Limit Checker every ${iplimit_interval} minutes
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=${iplimit_interval}min
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=sc-1forcr-iplimit.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+
+  backup_enable="${AUTO_BACKUP_ENABLE:-1}"
+  [[ "${backup_enable}" != "0" ]] && backup_enable="1"
+  backup_mode="$(echo "${AUTO_BACKUP_SCHEDULE_MODE:-interval}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "${backup_mode}" in
+    daily|daily_wib|wib) backup_mode="daily_wib" ;;
+    *) backup_mode="interval" ;;
+  esac
+  backup_interval="$(echo "${AUTO_BACKUP_INTERVAL_MINUTES:-120}" | tr -cd '0-9')"
+  [[ -z "${backup_interval}" || "${backup_interval}" -lt 1 || "${backup_interval}" -gt 10080 ]] && backup_interval="120"
+  backup_wib_hour="$(echo "${AUTO_BACKUP_WIB_HOUR:-2}" | tr -cd '0-9')"
+  [[ -z "${backup_wib_hour}" || "${backup_wib_hour}" -gt 23 ]] && backup_wib_hour="2"
+  backup_initial_delay_sec="$(restore_auto_backup_initial_delay_seconds "${backup_interval}")"
+  if [[ -f /etc/systemd/system/sc-1forcr-autobackup.service ]]; then
+    if [[ "${backup_mode}" == "daily_wib" ]]; then
+      cat > /etc/systemd/system/sc-1forcr-autobackup.timer <<EOF_TIMER
+[Unit]
+Description=Run SC 1FORCR auto backup daily at $(printf '%02d' "${backup_wib_hour}"):00 WIB
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=30s
+Unit=sc-1forcr-autobackup.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+    else
+      cat > /etc/systemd/system/sc-1forcr-autobackup.timer <<EOF_TIMER
+[Unit]
+Description=Run SC 1FORCR auto backup every ${backup_interval} minutes
+
+[Timer]
+OnActiveSec=${backup_initial_delay_sec}s
+OnUnitInactiveSec=${backup_interval}min
+AccuracySec=1s
+Persistent=false
+RandomizedDelaySec=30s
+Unit=sc-1forcr-autobackup.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+    fi
+  fi
+
+  auto_reboot_enable="${AUTO_REBOOT_ENABLE:-0}"
+  [[ "${auto_reboot_enable}" != "0" ]] && auto_reboot_enable="1"
+  auto_reboot_interval="$(echo "${AUTO_REBOOT_INTERVAL_MINUTES:-1440}" | tr -cd '0-9')"
+  [[ -z "${auto_reboot_interval}" || "${auto_reboot_interval}" -lt 30 || "${auto_reboot_interval}" -gt 10080 ]] && auto_reboot_interval="1440"
+  auto_reboot_mode="$(echo "${AUTO_REBOOT_SCHEDULE_MODE:-interval}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "${auto_reboot_mode}" in
+    daily|daily_wib|wib) auto_reboot_mode="daily_wib" ;;
+    *) auto_reboot_mode="interval" ;;
+  esac
+  auto_reboot_wib_hour="$(echo "${AUTO_REBOOT_WIB_HOUR:-3}" | tr -cd '0-9')"
+  [[ -n "${auto_reboot_wib_hour}" ]] && auto_reboot_wib_hour="$((10#${auto_reboot_wib_hour}))"
+  [[ -z "${auto_reboot_wib_hour}" || "${auto_reboot_wib_hour}" -gt 23 ]] && auto_reboot_wib_hour="3"
+  if [[ -f /etc/systemd/system/sc-1forcr-autoreboot.service ]]; then
+    if [[ "${auto_reboot_mode}" == "daily_wib" ]]; then
+      cat > /etc/systemd/system/sc-1forcr-autoreboot.timer <<EOF_TIMER
+[Unit]
+Description=Run SC 1FORCR auto reboot daily at $(printf '%02d' "${auto_reboot_wib_hour}"):00 WIB
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=1min
+RandomizedDelaySec=30s
+Unit=sc-1forcr-autoreboot.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+    else
+      cat > /etc/systemd/system/sc-1forcr-autoreboot.timer <<EOF_TIMER
+[Unit]
+Description=Run SC 1FORCR auto reboot every ${auto_reboot_interval} minutes
+
+[Timer]
+OnActiveSec=${auto_reboot_interval}min
+OnUnitInactiveSec=${auto_reboot_interval}min
+Persistent=false
+AccuracySec=1min
+Unit=sc-1forcr-autoreboot.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+    fi
+  fi
+
+  pull_enable="${AUTO_PULL_UPDATE_ENABLE:-1}"
+  [[ "${pull_enable}" != "0" ]] && pull_enable="1"
+  pull_interval="$(echo "${AUTO_PULL_UPDATE_INTERVAL_MINUTES:-360}" | tr -cd '0-9')"
+  [[ -z "${pull_interval}" || "${pull_interval}" -lt 1 || "${pull_interval}" -gt 1440 ]] && pull_interval="360"
+  if [[ -f /etc/systemd/system/sc-1forcr-pull-update.service ]]; then
+    cat > /etc/systemd/system/sc-1forcr-pull-update.timer <<EOF_TIMER
+[Unit]
+Description=Check SC 1FORCR update trigger every ${pull_interval} minutes
+
+[Timer]
+OnActiveSec=3m
+OnUnitInactiveSec=${pull_interval}min
+AccuracySec=30s
+Persistent=false
+RandomizedDelaySec=30s
+Unit=sc-1forcr-pull-update.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+  fi
+  if [[ -f /etc/systemd/system/sc-1forcr-pull-summary-update.service ]]; then
+    cat > /etc/systemd/system/sc-1forcr-pull-summary-update.timer <<EOF_TIMER
+[Unit]
+Description=Check SC 1FORCR Summary API update trigger every ${pull_interval} minutes
+
+[Timer]
+OnActiveSec=4m
+OnUnitInactiveSec=${pull_interval}min
+AccuracySec=30s
+Persistent=false
+RandomizedDelaySec=45s
+Unit=sc-1forcr-pull-summary-update.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+  fi
+
+  notify_enable="${ONLINE_NOTIFY_ENABLE:-1}"
+  [[ "${notify_enable}" != "0" ]] && notify_enable="1"
+  notify_interval="$(echo "${ONLINE_NOTIFY_INTERVAL_HOURS:-3}" | tr -cd '0-9')"
+  [[ -z "${notify_interval}" || "${notify_interval}" -lt 1 || "${notify_interval}" -gt 168 ]] && notify_interval="3"
+  if [[ -f /etc/systemd/system/sc-1forcr-online-notify.service ]]; then
+    cat > /etc/systemd/system/sc-1forcr-online-notify.timer <<EOF_TIMER
+[Unit]
+Description=Check SC 1FORCR online account notifier every 15 minutes (report every ${notify_interval} hours)
+
+[Timer]
+# Timer hanya memeriksa; jadwal kirim dijaga script lewat stempel kirim terakhir.
+# OnBootSec menjamin cek pertama setelah reboot walau ada daemon-reload.
+OnBootSec=10min
+OnActiveSec=10min
+OnUnitInactiveSec=15min
+AccuracySec=1min
+RandomizedDelaySec=0
+Persistent=false
+Unit=sc-1forcr-online-notify.service
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+  fi
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now sc-1forcr-iplimit.timer >/dev/null 2>&1 || true
+  systemctl restart sc-1forcr-iplimit.timer >/dev/null 2>&1 || true
+  systemctl start sc-1forcr-iplimit.service >/dev/null 2>&1 || true
+
+  if [[ "${backup_enable}" == "1" ]]; then
+    systemctl enable --now sc-1forcr-autobackup.timer >/dev/null 2>&1 || true
+    systemctl restart sc-1forcr-autobackup.timer >/dev/null 2>&1 || true
+  else
+    systemctl disable --now sc-1forcr-autobackup.timer >/dev/null 2>&1 || true
+  fi
+
+  if [[ "${auto_reboot_enable}" == "1" ]]; then
+    systemctl enable --now sc-1forcr-autoreboot.timer >/dev/null 2>&1 || true
+    systemctl restart sc-1forcr-autoreboot.timer >/dev/null 2>&1 || true
+  else
+    systemctl disable --now sc-1forcr-autoreboot.timer >/dev/null 2>&1 || true
+  fi
+
+  if [[ "${pull_enable}" == "1" ]]; then
+    systemctl enable --now sc-1forcr-pull-update.timer >/dev/null 2>&1 || true
+    systemctl restart sc-1forcr-pull-update.timer >/dev/null 2>&1 || true
+    if [[ -f /etc/systemd/system/sc-1forcr-pull-summary-update.service ]]; then
+      systemctl enable --now sc-1forcr-pull-summary-update.timer >/dev/null 2>&1 || true
+      systemctl restart sc-1forcr-pull-summary-update.timer >/dev/null 2>&1 || true
+    fi
+  else
+    systemctl disable --now sc-1forcr-pull-update.timer >/dev/null 2>&1 || true
+    systemctl disable --now sc-1forcr-pull-summary-update.timer >/dev/null 2>&1 || true
+  fi
+
+  if [[ "${notify_enable}" == "1" ]]; then
+    systemctl enable --now sc-1forcr-online-notify.timer >/dev/null 2>&1 || true
+    systemctl restart sc-1forcr-online-notify.timer >/dev/null 2>&1 || true
+  else
+    systemctl disable --now sc-1forcr-online-notify.timer >/dev/null 2>&1 || true
+  fi
+}
+
+python3 - "${backup_file}" "${DB_PATH}" "${summary_file}" <<'PY'
+import json
+import sqlite3
+import sys
+import os
+import shlex
+
+backup_path = sys.argv[1]
+db_path = sys.argv[2]
+summary_path = sys.argv[3] if len(sys.argv) > 3 else ""
+
+with open(backup_path, "r", encoding="utf-8") as f:
+    root = json.load(f)
+data = root.get("data") or {}
+if not isinstance(data, dict):
+    raise ValueError("Data backup tidak valid")
+import importlib.util
+spec = importlib.util.spec_from_file_location("backup_state", "/usr/local/lib/sc-1forcr/backup-state.py")
+state = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(state)
+# Validate every identity/date before modifying accounts, files, or services.
+identity = state.IdentityRestore(data.get("identity"))
+reserved = {"root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy", "www-data", "backup", "list", "irc", "gnats", "nobody", "sshd", "postgres", "mysql", "redis"}
+skipped_ssh = []
+for kind in ("ssh", "vmess", "vless", "trojan"):
+    rows = data.get(kind) or []
+    if not isinstance(rows, list):
+        raise ValueError("Daftar akun backup tidak valid")
+    kept = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Baris akun backup tidak valid")
+        row["username"] = str(row.get("username") or "").strip()
+        if kind == "ssh":
+            row["username"] = row["username"].lower()
+            if row["username"] in reserved:
+                raise ValueError("Username SSH backup merupakan akun sistem")
+            # Username yang tidak bisa dibuat sebagai user Linux oleh SC (misalnya
+            # diawali angka, seperti "12nov" dari script lain) dilewati dan
+            # dilaporkan, bukan membatalkan restore ratusan akun lainnya.
+            if not state.re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", row["username"]):
+                skipped_ssh.append(row["username"])
+                continue
+            row["password"] = str(row.get("password") or "")
+            if not row["password"] or any(c in row["password"] for c in "\r\n:"):
+                raise ValueError("Password SSH backup tidak valid")
+        row["date_exp"] = state.normalize_expiry(row.get("date_exp") or row.get("exp") or row.get("to"))
+        kept.append(row)
+    if kind == "ssh":
+        data["ssh"] = kept
+if skipped_ssh:
+    skipped_set = set(skipped_ssh)
+    for key in ("quota_usage", "quota_locks"):
+        extra = data.get(key)
+        if isinstance(extra, list):
+            data[key] = [r for r in extra if not (
+                isinstance(r, dict)
+                and str(r.get("account_type", "")).strip().lower() == "ssh"
+                and str(r.get("username", "")).strip().lower() in skipped_set)]
+    zv = data.get("zivpn_auth")
+    if isinstance(zv, list):
+        data["zivpn_auth"] = [x for x in zv if str(x).strip().lower() not in skipped_set]
+
+conn = sqlite3.connect(db_path)
+cur = conn.cursor()
+previous_ssh_users = {r[0] for r in cur.execute("SELECT LOWER(username) FROM account_sshs")}
+
+def to_int(v, d=0):
+    try:
+        return int(v)
+    except Exception:
+        return d
+
+def pick_limitip(r):
+    return to_int((r or {}).get("limitip", (r or {}).get("limit_ip", 0)), 0)
+
+def pick_quota(r):
+    raw = (r or {})
+    q = to_int(raw.get("quota", 0), 0)
+    if q > 0:
+        return q
+    max_bw = to_int(raw.get("max_bw", 0), 0)
+    if max_bw > 0:
+        return max(1, (max_bw + (1024 * 1024 * 1024) - 1) // (1024 * 1024 * 1024))
+    return 0
+
+def restored_status(raw):
+    s = str(raw or "").strip().upper()
+    if not s:
+        return "AKTIF"
+    if s in ("AKTIF", "ACTIVE", "NORMAL", "UNLOCKED", "ENABLE", "ENABLED", "OK"):
+        return "AKTIF"
+    if s in ("EXPIRED", "KADALUARSA", "RECOVERY"):
+        return "EXPIRED"
+    if s == "LOCK_QUOTA":
+        return "LOCK_QUOTA"
+    if s in ("LOCK", "LOCKED", "LOCK_TMP", "BANNED", "BAN"):
+        return "LOCK"
+    return "AKTIF"
+
+def upsert_account_usage(account_type, username, r):
+    used = to_int((r or {}).get("used_bytes", (r or {}).get("use_bw", 0)), 0)
+    if used <= 0:
+        return
+    cur.execute(
+        """
+        INSERT INTO account_quota_usage(account_type,username,used_bytes,last_counter_bytes,updated_at)
+        VALUES(?,?,?,?,strftime('%s','now'))
+        ON CONFLICT(account_type,username) DO UPDATE SET
+          used_bytes=MAX(account_quota_usage.used_bytes, excluded.used_bytes),
+          updated_at=excluded.updated_at
+        """,
+        (account_type, username, used, 0),
+    )
+
+def upsert_ssh(rows):
+    for r in rows:
+        u = str((r or {}).get("username", "")).strip()
+        if not u:
+            continue
+        cur.execute(
+            """
+            INSERT INTO account_sshs(username,password,date_exp,status,quota,limitip,owner_telegram_id,owner_telegram_chat_id)
+            VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(username) DO UPDATE SET
+              password=excluded.password,
+              date_exp=excluded.date_exp,
+              status=excluded.status,
+              quota=excluded.quota,
+              limitip=excluded.limitip,
+              owner_telegram_id=excluded.owner_telegram_id,
+              owner_telegram_chat_id=excluded.owner_telegram_chat_id
+            """,
+            (
+                u,
+                str((r or {}).get("password", "")),
+                str((r or {}).get("date_exp", "")),
+                restored_status((r or {}).get("status")),
+                pick_quota(r),
+                pick_limitip(r),
+                to_int((r or {}).get("owner_telegram_id", 0), 0) or None,
+                to_int((r or {}).get("owner_telegram_chat_id", 0), 0) or None,
+            ),
+        )
+        upsert_account_usage("ssh", u, r)
+
+def upsert_uuid(table, rows):
+    for r in rows:
+        u = str((r or {}).get("username", "")).strip()
+        if not u:
+            continue
+        cur.execute(
+            f"""
+            INSERT INTO {table}(username,uuid,date_exp,status,quota,limitip,owner_telegram_id,owner_telegram_chat_id)
+            VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(username) DO UPDATE SET
+              uuid=excluded.uuid,
+              date_exp=excluded.date_exp,
+              status=excluded.status,
+              quota=excluded.quota,
+              limitip=excluded.limitip,
+              owner_telegram_id=excluded.owner_telegram_id,
+              owner_telegram_chat_id=excluded.owner_telegram_chat_id
+            """,
+            (
+                u,
+                str((r or {}).get("uuid", "")),
+                str((r or {}).get("date_exp", "")),
+                restored_status((r or {}).get("status")),
+                pick_quota(r),
+                pick_limitip(r),
+                to_int((r or {}).get("owner_telegram_id", 0), 0) or None,
+                to_int((r or {}).get("owner_telegram_chat_id", 0), 0) or None,
+            ),
+        )
+        usage_type = "vmess" if table == "account_vmesses" else "vless"
+        upsert_account_usage(usage_type, u, r)
+
+def upsert_trojan(rows):
+    for r in rows:
+        u = str((r or {}).get("username", "")).strip()
+        if not u:
+            continue
+        # Kompatibilitas:
+        # - backup native: pakai "password"
+        # - backup script lain: pakai "uuid"
+        trojan_secret = str((r or {}).get("password", "")).strip()
+        if not trojan_secret:
+            trojan_secret = str((r or {}).get("uuid", "")).strip()
+        if not trojan_secret:
+            trojan_secret = str((r or {}).get("id", "")).strip()
+        if not trojan_secret:
+            trojan_secret = str((r or {}).get("secret", "")).strip()
+        cur.execute(
+            """
+            INSERT INTO account_trojans(username,password,date_exp,status,quota,limitip,owner_telegram_id,owner_telegram_chat_id)
+            VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(username) DO UPDATE SET
+              password=excluded.password,
+              date_exp=excluded.date_exp,
+              status=excluded.status,
+              quota=excluded.quota,
+              limitip=excluded.limitip,
+              owner_telegram_id=excluded.owner_telegram_id,
+              owner_telegram_chat_id=excluded.owner_telegram_chat_id
+            """,
+            (
+                u,
+                trojan_secret,
+                str((r or {}).get("date_exp", "")),
+                restored_status((r or 
+                {}).get("status")),
+                pick_quota(r),
+                pick_limitip(r),
+                to_int((r or {}).get("owner_telegram_id", 0), 0) or None,
+                to_int((r or {}).get("owner_telegram_chat_id", 0), 0) or None,
+            ),
+        )
+        upsert_account_usage("trojan", u, r)
+
+def upsert_quota_usage(rows):
+    for r in rows:
+        t = str((r or {}).get("account_type", "")).strip().lower()
+        u = str((r or {}).get("username", "")).strip()
+        if not t or not u:
+            continue
+        cur.execute(
+            """
+            INSERT INTO account_quota_usage(account_type,username,used_bytes,last_counter_bytes,updated_at)
+            VALUES(?,?,?,?,?)
+            ON CONFLICT(account_type,username) DO UPDATE SET
+              used_bytes=excluded.used_bytes,
+              last_counter_bytes=excluded.last_counter_bytes,
+              updated_at=excluded.updated_at
+            """,
+            (
+                t,
+                u,
+                to_int((r or {}).get("used_bytes", 0)),
+                to_int((r or {}).get("last_counter_bytes", 0)),
+                to_int((r or {}).get("updated_at", 0)),
+            ),
+        )
+
+def upsert_quota_locks(rows):
+    lock_tables = {
+        "ssh": "account_sshs",
+        "vmess": "account_vmesses",
+        "vless": "account_vlesses",
+        "trojan": "account_trojans",
+    }
+    for r in rows:
+        t = str((r or {}).get("account_type", "")).strip().lower()
+        u = str((r or {}).get("username", "")).strip()
+        if not t or not u:
+            continue
+        cur.execute(
+            """
+            INSERT INTO account_quota_locks(account_type,username,quota_bytes,used_bytes,locked_at)
+            VALUES(?,?,?,?,?)
+            ON CONFLICT(account_type,username) DO UPDATE SET
+              quota_bytes=excluded.quota_bytes,
+              used_bytes=excluded.used_bytes,
+              locked_at=excluded.locked_at
+            """,
+            (
+                t,
+                u,
+                to_int((r or {}).get("quota_bytes", 0)),
+                to_int((r or {}).get("used_bytes", 0)),
+                to_int((r or {}).get("locked_at", 0)),
+            ),
+        )
+        table = lock_tables.get(t)
+        if table:
+            cur.execute(f"UPDATE {table} SET status='LOCK_QUOTA' WHERE LOWER(username)=LOWER(?)", (u.lower(),))
+
+SETTINGS_KEYS = [
+    "AUTO_BACKUP_ENABLE",
+    "AUTO_BACKUP_DIR",
+    "AUTO_BACKUP_KEEP_DAYS",
+    "AUTO_BACKUP_INTERVAL_MINUTES",
+    "AUTO_BACKUP_SCHEDULE_MODE",
+    "AUTO_BACKUP_WIB_HOUR",
+    "AUTO_REBOOT_ENABLE",
+    "AUTO_REBOOT_INTERVAL_MINUTES",
+    "AUTO_REBOOT_SCHEDULE_MODE",
+    "AUTO_REBOOT_WIB_HOUR",
+    "AUTO_PULL_UPDATE_ENABLE",
+    "AUTO_PULL_UPDATE_INTERVAL_MINUTES",
+    "AUTO_PULL_UPDATE_FAIL_COOLDOWN_MINUTES",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+    "ONLINE_NOTIFY_ENABLE",
+    "ONLINE_NOTIFY_INTERVAL_HOURS",
+    "ONLINE_NOTIFY_ACTIVE_WINDOW_SECONDS",
+    "RESOURCE_AUTOTUNE_ENABLE",
+    "RESOURCE_TARGET_USAGE_PERCENT",
+    "RESOURCE_AUTOTUNE_INTERVAL_MINUTES",
+    "RESOURCE_CAPACITY_STATE_FILE",
+    "IPLIMIT_CHECK_INTERVAL_MINUTES",
+    "IPLIMIT_LOCK_MINUTES",
+    "IPLIMIT_LOCK_HISTORY_RETENTION_DAYS",
+    "IPLIMIT_AUTO_LOCK_ENABLE",
+    "SLOWDNS_AUTO_LOCK_ENABLE",
+    "QUOTA_LOCK_ENABLE",
+    "ACCOUNT_BANNER_ENABLE",
+    "IPLIMIT_AUTO_TUNE",
+    "IPLIMIT_DEBUG",
+    "DROPBEAR_LOG_MAX_LINES",
+    "DROPBEAR_RECENT_LOG_MAX_LINES",
+    "DROPBEAR_KEEPALIVE_SECONDS",
+    "DROPBEAR_IDLE_TIMEOUT_SECONDS",
+    "UDPHC_LOG_LINES_HISTORY",
+    "UDPHC_LOG_LINES_REALTIME",
+    "UDPHC_LOG_LINES_CHECKER",
+    "XRAY_BLOCK_TCP_PORTS",
+    "XRAY_RECENT_WINDOW_MINUTES",
+    "XRAY_ACTIVE_WINDOW_SECONDS",
+    "XRAY_MIN_HITS_PER_IP",
+    "XRAY_REAL_IP_ENABLE",
+    "XRAY_XHTTP_ENABLE",
+    "XRAY_MULTIPATH_ENABLE",
+    "EXTRA_TLS_PORTS",
+    "EXTRA_NTLS_PORTS",
+    "TUNNEL_LOCAL_GUARD_ENABLE",
+    "TUNNEL_ADMIN_SSH_ALLOW",
+    "SSH_BRUTE_GUARD_ENABLE",
+    "SSHD_HARDEN_ENABLE",
+    "SERVICE_SSH_ENABLE",
+    "SERVICE_VMESS_ENABLE",
+    "SERVICE_VLESS_ENABLE",
+    "SERVICE_TROJAN_ENABLE",
+    "SERVICE_UDP_ENABLE",
+    "XRAY_LIVE_IP_TTL_SECONDS",
+    "XRAY_PATHS_VMESS",
+    "XRAY_PATHS_VLESS",
+    "XRAY_PATHS_TROJAN",
+    "WILDCARD_ENABLE",
+    "WILDCARD_BASE_DOMAIN",
+    "WILDCARD_BUG_PREFIX",
+    "WILDCARD_BUG_PREFIXES",
+    "WILDCARD_XRAY_HOST",
+    "WILDCARD_XRAY_HOSTS",
+    "XRAY_PUBLIC_HOST",
+    "XRAY_FRONT_DOMAIN",
+    "XRAY_FRONT_DOMAINS",
+    "VMESS_BUG_PROFILE_ADDRESS",
+    "VMESS_BUG_PROFILE_SNI",
+    "VMESS_BUG_PROFILE_HOST",
+    "VMESS_BUG_PROFILE_ALLOW_INSECURE",
+    "ZIVPN_ACTIVE_WINDOW_SECONDS",
+    "ZIVPN_HANDOFF_GRACE_SECONDS",
+    "ZIVPN_LIVE_TTL_SECONDS",
+    "ZIVPN_AUTH_APPLY_MODE",
+    "ZIVPN_AUTH_MODE",
+    "ZIVPN_RELOAD_ON_AUTH_CHANGE",
+    "ACTIVE_UDP_BACKEND",
+    "SSH_HC_AUTH_LOOKBACK_HOURS",
+    "SSHWS_TCP_KEEPALIVE_SECONDS",
+    "SSHWS_UDPGW_PORTS",
+    "SSHWS_UDPGW_SINGLE_PROCESS",
+    "SSHWS_UDPGW_MAX_CLIENTS",
+    "SSHWS_UDPGW_MAX_CONNECTIONS_PER_CLIENT",
+    "SSHWS_UDPGW_MEMORY_MAX",
+    "SSHWS_UDPGW_BIND_ADDR",
+    "SSHWS_UDPGW_CLIENT_SNDBUF",
+    "SSHWS_ACCOUNT_SESSION_HARD_LIMIT",
+    "SSH_TUNNEL_SHELL",
+    "SSH_TUNNEL_BLOCK_OUTBOUND_SSH",
+    "SSH_TUNNEL_BLOCK_OUTBOUND_PORTS",
+    "TUNNEL_ABUSE_GUARD_ENABLE",
+    "TUNNEL_ABUSE_BLOCK_TCP_PORTS",
+    "SSHWS_LOOP_GUARD_ENABLE",
+    "SSHWS_LOOP_GUARD_PORTS",
+    "SSHWS_LOOP_GUARD_NEW_ABOVE",
+    "SSHWS_LOOP_GUARD_BURST",
+    "SSHWS_LOOP_GUARD_CONNLIMIT_ABOVE",
+    "SSHWS_NGINX_LIMIT_ENABLE",
+    "SSHWS_NGINX_LIMIT_RATE",
+    "SSHWS_NGINX_LIMIT_BURST",
+    "SSHWS_NGINX_LIMIT_CONN",
+    "NGINX_WORKER_CONNECTIONS",
+    "NGINX_WORKER_RLIMIT_NOFILE",
+    "NGINX_SERVICE_LIMIT_NOFILE",
+    "SC_API_MEMORY_MAX",
+    "SSHWS_SERVICE_MEMORY_MAX",
+]
+SETTINGS_KEY_SET = set(SETTINGS_KEYS)
+APP_ENV_FILE = "/opt/sc-1forcr/.env"
+SC_ENV_FILE = "/etc/sc-1forcr.env"
+
+def clean_setting_value(value):
+    text = str(value if value is not None else "").strip()
+    text = text.replace("\r", "").replace("\n", "")
+    return text[:512]
+
+def restore_runtime_settings(settings_input):
+    settings = {}
+    if isinstance(settings_input, dict):
+        for key in SETTINGS_KEYS:
+            if key in settings_input:
+                settings[key] = clean_setting_value(settings_input.get(key))
+    # Plan files first, then atomically apply/rollback with the server identity.
+    identity.stage_runtime(settings, data)
+    return len(settings)
+
+try:
+    restored_settings = restore_runtime_settings(data.get("settings") or data.get("runtime_settings") or {})
+except Exception:
+    conn.close()
+    raise
+
+for kind in ("ssh", "vmess", "vless", "trojan"):
+    for row in data.get(kind) or []:
+        status = restored_status(row.get("status") or row.get("status_lock"))
+        row["status"] = "EXPIRED" if status == "AKTIF" and state.expired(row["date_exp"]) else status
+
+upsert_ssh(data.get("ssh") or [])
+upsert_uuid("account_vmesses", data.get("vmess") or [])
+upsert_uuid("account_vlesses", data.get("vless") or [])
+upsert_trojan(data.get("trojan") or [])
+upsert_quota_usage(data.get("quota_usage") or [])
+upsert_quota_locks(data.get("quota_locks") or [])
+
+zivpn_auth = data.get("zivpn_auth") or []
+if not isinstance(zivpn_auth, list) or len(zivpn_auth) == 0:
+    zivpn_auth = [str((r or {}).get("username", "")).strip().lower() for r in (data.get("ssh") or [])]
+if isinstance(zivpn_auth, list):
+    clean = []
+    seen = set()
+    for item in zivpn_auth:
+        v = str(item).strip().lower()
+        if not v or v in seen:
+            continue
+        seen.add(v)
+        clean.append(v)
+    # Jika mode auth ZIVPN pakai HTTP/DB, jangan paksakan menulis config passwords.
+    # Hanya tulis config auth.passwords saat explicit mode passwords.
+    if str(os.environ.get("ZIVPN_AUTH_MODE", "http")).strip().lower() == "passwords":
+        try:
+            with open("/etc/zivpn/config.json", "r", encoding="utf-8") as f:
+                zcfg = json.load(f)
+        except Exception:
+            zcfg = {}
+        if not isinstance(zcfg, dict):
+            zcfg = {}
+        auth = zcfg.get("auth")
+        if not isinstance(auth, dict):
+            auth = {}
+        auth["mode"] = "passwords"
+        auth["config"] = clean
+        zcfg["auth"] = auth
+        try:
+            with open("/etc/zivpn/config.json", "w", encoding="utf-8") as f:
+                json.dump(zcfg, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+
+undo_ssh = None
+try:
+    identity.apply()
+    # Respect quota locks applied above, even if the account row said AKTIF.
+    ssh_runtime = []
+    for row in data.get("ssh") or []:
+        values = cur.execute("SELECT username,password,date_exp,status FROM account_sshs WHERE username=?", (row["username"],)).fetchone()
+        ssh_runtime.append(dict(zip(("username", "password", "date_exp", "status"), values)))
+    # DB rows alone do not create SSH/Dropbear login users on a fresh VPS.
+    undo_ssh = state.sync_ssh(ssh_runtime, previous_ssh_users)
+    # Status akhir per akun (setelah expired dan kunci kuota diterapkan).
+    account_counts = {}
+    for kind, table in (("ssh", "account_sshs"), ("vmess", "account_vmesses"),
+                        ("vless", "account_vlesses"), ("trojan", "account_trojans")):
+        names = [row["username"] for row in data.get(kind) or [] if row.get("username")]
+        active = 0
+        for name in names:
+            got = cur.execute(f"SELECT status FROM {table} WHERE username=?", (name,)).fetchone()
+            if got and str(got[0] or "").strip().upper() == "AKTIF":
+                active += 1
+        account_counts[kind] = (len(names), active)
+    conn.commit()
+except Exception:
+    conn.rollback()
+    try:
+        if undo_ssh:
+            undo_ssh()
+    finally:
+        identity.rollback()
+    raise
+finally:
+    conn.close()
+if restored_settings:
+    print(f"Runtime settings restored: {restored_settings}", file=sys.stderr)
+
+# Ringkasan untuk menu, web, dan bot. Pubkey SlowDNS memang publik (dibagikan
+# ke pengguna); private key tidak pernah ditulis di sini.
+labels = {"ssh": "SSH/UDP", "vmess": "VMESS", "vless": "VLESS", "trojan": "TROJAN"}
+summary_lines = []
+for kind in ("ssh", "vmess", "vless", "trojan"):
+    total, active = account_counts.get(kind, (0, 0))
+    if total:
+        summary_lines.append(f"{labels[kind]}: {total} akun (aktif {active})")
+if skipped_ssh:
+    summary_lines.append("SSH dilewati (username tidak valid untuk SC, harus diawali huruf): " + ", ".join(skipped_ssh[:20]))
+restored_pubkey = ""
+if not isinstance(data.get("identity"), dict):
+    summary_lines.append("Domain & kunci SlowDNS: TIDAK ada di file backup ini (backup format lama), jadi milik VPS ini tidak diubah.")
+else:
+    restored_domain = identity.updates.get("DOMAIN", "")
+    if identity.domain_kept:
+        summary_lines.append("Domain: tetap " + state.read_env().get("DOMAIN", "") + " (domain backup " + identity.domain_kept
+                             + " tidak punya sertifikat yang masih berlaku). Link/config Xray pembeli perlu memakai domain ini.")
+    else:
+        summary_lines.append("Domain: " + (restored_domain or "tidak ada di backup, tidak diubah"))
+    if identity.tls_skipped and not identity.domain_kept:
+        summary_lines.append("Sertifikat di backup sudah kedaluwarsa: sertifikat VPS ini tetap dipakai.")
+    if identity.slowdns is None:
+        summary_lines.append("Kunci SlowDNS: tidak ada di backup, kunci VPS ini tidak diubah.")
+    else:
+        restored_pubkey = (identity.files.get(state.KEY_DIR + "/server.pub") or ("",))[0].strip()
+        if restored_pubkey:
+            summary_lines.append("Kunci SlowDNS: dipulihkan dari backup. Pubkey: " + restored_pubkey)
+        else:
+            summary_lines.append("Kunci SlowDNS: backup tidak berisi kunci, kunci VPS ini tidak diubah.")
+        summary_lines.append("SlowDNS: " + ("aktif" if identity.slowdns.get("enabled") else "nonaktif") + " (mengikuti backup)")
+summary = {
+    "lines": summary_lines,
+    "identity": isinstance(data.get("identity"), dict),
+    "slowdns_pubkey": restored_pubkey,
+}
+for line in summary_lines:
+    print(line)
+if summary_path:
+    try:
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False)
+    except Exception:
+        pass
+PY
+
+chown root:root "${DB_PATH}" >/dev/null 2>&1 || true
+chmod 600 "${DB_PATH}" >/dev/null 2>&1 || true
+chmod 644 /etc/sc-1forcr/banner.html >/dev/null 2>&1 || true
+chmod 644 /etc/sc-1forcr/banner.txt >/dev/null 2>&1 || true
+apply_restored_runtime_units
+
+# Restart layanan inti dijalankan sebagai unit transient systemd yang tertunda,
+# BUKAN langsung di sini. Restore lewat web dilayani OLEH sc-1forcr-api melalui
+# nginx/haproxy; kalau direstart di tengah request, koneksi putus dan browser
+# menerima halaman error HTML (bukan JSON) -- persis gejala "Unexpected token '<'".
+# systemd-run menaruh restart di cgroup terpisah, jadi TIDAK ikut mati saat
+# sc-1forcr-api direstart (setsid saja tidak cukup: prosesnya masih di cgroup
+# API dan ikut dibunuh systemd). --on-active=2 memberi API waktu membalas 200
+# lebih dulu. Restore lewat menu CLI tetap benar (layanan tetap direstart).
+# ZIVPN/UDP Custom berbagi port; try-restart supaya backend yang sengaja mati
+# tidak dipaksa bind lalu crash-loop.
+_restore_zivpn_svc="${ZIVPN_SERVICE:-zivpn}"
+_restore_udp_svc="${UDPCUSTOM_SERVICE:-sc-1forcr-udpcustom}"
+_restore_restart_cmd="systemctl restart sc-1forcr-api xray sc-1forcr-sshws nginx haproxy ssh dropbear >/dev/null 2>&1; systemctl try-restart ${_restore_zivpn_svc} ${_restore_udp_svc} >/dev/null 2>&1"
+if command -v systemd-run >/dev/null 2>&1; then
+  systemd-run --quiet --collect --on-active=2 \
+    --unit="sc-1forcr-restore-restart-$(date +%s)" \
+    /bin/bash -c "${_restore_restart_cmd}" >/dev/null 2>&1 || true
+else
+  # Fallback tanpa systemd-run: minimal API tetap direstart (systemctl hanya
+  # mengirim permintaan ke systemd/PID1, jadi selesai walau proses ini dibunuh).
+  setsid bash -c "sleep 2; ${_restore_restart_cmd}" >/dev/null 2>&1 </dev/null &
+  disown 2>/dev/null || true
+fi
+echo "Restore akun selesai dari: ${backup_file}"

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+if [[ $- == *i* ]] && [[ "${EUID:-$(id -u)}" -eq 0 ]] && [[ -t 0 && -t 1 ]]; then
+  if [[ -f /var/lib/sc-1forcr/pending-op.env && -x /usr/local/sbin/lanjut-install && -z "${SC_PENDING_INSTALL_PROMPT_SHOWN:-}" ]]; then
+    if grep -q '^PENDING_TYPE=install$' /var/lib/sc-1forcr/pending-op.env 2>/dev/null; then
+      export SC_PENDING_INSTALL_PROMPT_SHOWN=1
+      echo
+      echo "Install SC 1FORCR sebelumnya belum selesai."
+      if [[ -f /var/lib/sc-1forcr/install-current.env ]]; then
+        # shellcheck disable=SC1091
+        source /var/lib/sc-1forcr/install-current.env >/dev/null 2>&1 || true
+        echo "Terakhir: ${STEP_MESSAGE:-unknown} (${STEP_PERCENT:-?}%)"
+      fi
+      echo "Tekan Enter untuk lanjutkan dari checkpoint terakhir, atau ketik skip untuk nanti."
+      printf "> "
+      read -r _sc_pending_ans || true
+      if [[ "${_sc_pending_ans,,}" != "skip" ]]; then
+        /usr/local/sbin/lanjut-install || true
+      else
+        echo "Pending install disimpan. Jalankan lanjut-install untuk melanjutkan."
+      fi
+    fi
+  fi
+fi

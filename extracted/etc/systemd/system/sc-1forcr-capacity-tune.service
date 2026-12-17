@@ -1,0 +1,17 @@
+[Unit]
+Description=SC 1FORCR Resource Capacity Analyzer
+After=network.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/sc-1forcr.env
+EnvironmentFile=-/opt/sc-1forcr/.env
+ExecStart=/usr/local/sbin/sc-1forcr-capacity-tune
+# Pengumpul data notif online jalan di dalam unit ini, jadi batas milik
+# service notif online tidak berlaku di sini; batasi di unit ini juga.
+TimeoutStartSec=5min
+Nice=10
+CPUQuota=50%
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true

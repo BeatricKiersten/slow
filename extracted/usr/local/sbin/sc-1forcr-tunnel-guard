@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# sc-1forcr-tunnel-guard {apply|status|clear}
+#
+# Membatasi koneksi yang dibuka atas nama pengguna VPN, supaya akun VPN tidak
+# bisa dipakai menyerang VPS ini atau server lain:
+# Mode longgar (keputusan pemilik): akun VPN bebas nge-ping dan konek ke mana
+# saja supaya segala jenis tunneling/bug dan "calculating ping" lancar. Yang
+# tetap ditutup cuma yang fatal dan tak dipakai tunneling:
+# - Ke alamat VPS sendiri (127.0.0.1 dan IP publik): semua lolos, KECUALI API
+#   Xray 10085 (bikin akun gratis). sshd tetap dibatasi 4 koneksi baru/menit
+#   untuk semua akun VPN sekaligus (pemilik VPS sering SSH ke VPS sambil konek
+#   VPN lewat VPS yang sama). ICMP echo (ping) lolos.
+# - Ke metadata provider 169.254.169.254: ditolak (pencurian kredensial VPS).
+#   Jaringan privat lain (10/8, 172.16/12, 192.168/16, ...) dibiarkan lolos.
+# - Port penyalahgunaan (SMTP/RDP/VNC/SMB, plus SSH kalau blokir SSH keluar
+#   aktif) tetap ditolak untuk menjaga reputasi IP; tidak memengaruhi tunneling
+#   kuota. Bisa dimatikan dengan TUNNEL_ABUSE_GUARD_ENABLE=0.
+# Pemilik trafik dikenali dari grup sc-1forcr-tunnel (akun SSH, Dropbear,
+# ZIVPN, UDP Custom) dan UID nobody (Xray). Hanya paket NEW yang diperiksa.
+#
+# Juga membatasi koneksi baru ke sshd per IP (brute force password root).
+# apply dipanggil install/update dan tiap siklus watchdog; iptables hanya
+# ditulis ulang kalau aturan yang diinginkan berubah atau hilang.
+set -uo pipefail
+
+ENV_FILE="${SC_ENV_FILE:-/etc/sc-1forcr.env}"
+GROUP="sc-1forcr-tunnel"
+STATE_FILE="${TUNNEL_GUARD_STATE_FILE:-/var/lib/sc-1forcr/tunnel-guard.state}"
+LOCK_FILE="${TUNNEL_GUARD_LOCK_FILE:-/run/sc-1forcr-tunnel-guard.lock}"
+OUT_CHAIN="SC1FORCR_TUN_OUT"
+LOCAL_CHAIN="SC1FORCR_TUN_LOCAL"
+PRIV_CHAIN="SC1FORCR_TUN_PRIV"
+SSH_CHAIN="SC1FORCR_SSH_GUARD"
+
+if [[ -f "${ENV_FILE}" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}" >/dev/null 2>&1 || true
+  set +a
+fi
+TUNNEL_SHELL="${SSH_TUNNEL_SHELL:-/usr/local/sbin/sc-1forcr-tunnel-shell}"
+
+# Tanpa proses baru (dipanggil berkali-kali tiap siklus watchdog).
+flag_on() {
+  local v="${1:-}"
+  v="${v,,}"
+  case "${v//[[:space:]]/}" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
+# Daftar port bersih, tanpa duplikat, dipisah koma.
+csv_ports() {
+  local p out="" seen="," all="$*"
+  all="${all//[,;]/ }"
+  for p in ${all}; do
+    p="${p//[!0-9]/}"
+    [[ -n "${p}" ]] || continue
+    p=$((10#${p}))
+    (( p >= 1 && p <= 65535 )) || continue
+    [[ "${seen}" == *",${p},"* ]] && continue
+    seen+="${p},"
+    out+="${out:+,}${p}"
+  done
+  printf '%s' "${out}"
+}
+
+# multiport menerima paling banyak 15 port per aturan.
+port_chunks() {
+  local csv="$1" p chunk="" n=0
+  for p in ${csv//,/ }; do
+    chunk+="${chunk:+,}${p}"
+    n=$((n + 1))
+    if (( n == 15 )); then printf '%s\n' "${chunk}"; chunk=""; n=0; fi
+  done
+  [[ -n "${chunk}" ]] && printf '%s\n' "${chunk}"
+  return 0
+}
+
+ensure_group() {
+  local line
+  line="$(getent group "${GROUP}" 2>/dev/null || true)"
+  if [[ -z "${line}" ]]; then
+    groupadd -r "${GROUP}" >/dev/null 2>&1 || return 1
+    line="$(getent group "${GROUP}" 2>/dev/null || true)"
+  fi
+  line="$(echo "${line}" | cut -d: -f3)"
+  [[ "${line}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "${line}"
+}
+
+# Akun SSH (dikenali dari shell tunnel) yang grup utamanya belum grup tunnel.
+reconcile_users() {
+  local gid="$1" user fixed=0
+  while IFS= read -r user; do
+    [[ -n "${user}" && "${user}" != "root" ]] || continue
+    if usermod -g "${GROUP}" "${user}" >/dev/null 2>&1; then fixed=$((fixed + 1)); fi
+  done < <(getent passwd 2>/dev/null | awk -F: -v sh="${TUNNEL_SHELL}" -v g="${gid}" '$7 == sh && $4 != g { print $1 }')
+  USERS_FIXED="${fixed}"
+}
+
+# Port sshd yang dibatasi: listener sshd publik dan Port di config sshd.
+# Port milik SC (80/443/Dropbear) tidak pernah ikut.
+sshd_ports() {
+  local ports reserved=",80,443,109,143,${DROPBEAR_PORT:-109},${DROPBEAR_ALT_PORT:-143}," p out=""
+  ports="$( { ss -Htlnp 2>/dev/null | awk '/"sshd"/ { a=$4; sub(/.*:/, "", a); print a }'; sshd -T 2>/dev/null | awk '$1 == "port" { print $2 }'; } | sort -u | tr '\n' ',')"
+  for p in ${ports//,/ }; do
+    [[ "${p}" =~ ^[0-9]+$ ]] || continue
+    [[ "${reserved}" == *",${p},"* ]] && continue
+    out+="${out:+,}${p}"
+  done
+  printf '%s' "$(csv_ports "${out:-22}")"
+}
+
+# Aturan yang diinginkan per keluarga alamat -> array global.
+build_rules() {
+  local fam="$1" chunk cidr
+  LOCAL_RULES=(); PRIV_RULES=(); OUT_RULES=(); OUT_JUMPS=(); SSH_RULES=(); SSH_JUMPS=()
+  # Mode longgar (keputusan pemilik): akun VPN boleh nge-ping dan konek ke mana
+  # saja -- ke VPS ini maupun ke luar -- supaya segala jenis tunneling/bug
+  # (termasuk host bug WC) dan "calculating ping" lancar. Yang tetap ditutup
+  # cuma dua hal yang tidak pernah dipakai tunneling tapi fatal kalau dibuka:
+  # Xray API 10085 (bikin akun Xray gratis) dan metadata cloud 169.254.169.254
+  # (pencurian kredensial VPS). ICMP echo (ping) selalu lolos. sshd ke VPS ini
+  # tetap dibatasi 4/menit untuk semua akun VPN sekaligus (pengganti batas
+  # per-IP di jalur lo, lihat V.1FSC.98).
+  if flag_on "${TUNNEL_LOCAL_GUARD_ENABLE:-1}"; then
+    if [[ "${fam}" == "4" ]]; then
+      OUT_RULES+=("-p icmp --icmp-type echo-request -j RETURN")
+    else
+      OUT_RULES+=("-p ipv6-icmp --icmpv6-type echo-request -j RETURN")
+    fi
+    LOCAL_RULES+=("-p tcp --dport 10085 -j REJECT --reject-with tcp-reset")
+    if flag_on "${TUNNEL_ADMIN_SSH_ALLOW:-1}" && [[ -n "${SSHD_PORTS}" ]]; then
+      while IFS= read -r chunk; do
+        [[ -n "${chunk}" ]] || continue
+        LOCAL_RULES+=("-p tcp -m multiport --dports ${chunk} -m hashlimit --hashlimit-name sc_tunssh${fam} --hashlimit-above 4/minute --hashlimit-burst 8 -j REJECT --reject-with tcp-reset")
+        LOCAL_RULES+=("-p tcp -m multiport --dports ${chunk} -j RETURN")
+      done < <(port_chunks "${SSHD_PORTS}")
+    elif [[ -n "${SSHD_PORTS}" ]]; then
+      while IFS= read -r chunk; do
+        [[ -n "${chunk}" ]] && LOCAL_RULES+=("-p tcp -m multiport --dports ${chunk} -j REJECT --reject-with tcp-reset")
+      done < <(port_chunks "${SSHD_PORTS}")
+    fi
+    LOCAL_RULES+=("-j RETURN")
+    PRIV_RULES=("-p tcp -j REJECT --reject-with tcp-reset" "-j REJECT")
+    OUT_RULES+=("-m addrtype --dst-type LOCAL -j ${LOCAL_CHAIN}")
+    if [[ "${fam}" == "4" ]]; then
+      OUT_RULES+=("-d 169.254.169.254 -j ${PRIV_CHAIN}")
+    else
+      OUT_RULES+=("-d fd00:ec2::254 -j ${PRIV_CHAIN}")
+    fi
+  fi
+  if flag_on "${TUNNEL_ABUSE_GUARD_ENABLE:-1}" && [[ -n "${ABUSE_PORTS}" ]]; then
+    while IFS= read -r chunk; do
+      [[ -n "${chunk}" ]] && OUT_RULES+=("-p tcp -m multiport --dports ${chunk} -j REJECT --reject-with tcp-reset")
+    done < <(port_chunks "${ABUSE_PORTS}")
+  fi
+  if flag_on "${SSH_TUNNEL_BLOCK_OUTBOUND_SSH:-0}" && [[ -n "${SSH_OUT_PORTS}" ]]; then
+    while IFS= read -r chunk; do
+      [[ -n "${chunk}" ]] && OUT_RULES+=("-p tcp -m multiport --dports ${chunk} -j REJECT --reject-with tcp-reset")
+    done < <(port_chunks "${SSH_OUT_PORTS}")
+  fi
+  if (( ${#OUT_RULES[@]} > 0 )); then
+    [[ -n "${TUN_GID}" ]] && OUT_JUMPS+=("-m conntrack --ctstate NEW -m owner --gid-owner ${TUN_GID} -j ${OUT_CHAIN}")
+    [[ -n "${NOBODY_UID}" ]] && OUT_JUMPS+=("-m conntrack --ctstate NEW -m owner --uid-owner ${NOBODY_UID} -j ${OUT_CHAIN}")
+  fi
+  if flag_on "${SSH_BRUTE_GUARD_ENABLE:-1}" && [[ -n "${SSHD_PORTS}" ]]; then
+    local mask=32
+    [[ "${fam}" == "6" ]] && mask=64
+    while IFS= read -r chunk; do
+      [[ -n "${chunk}" ]] && SSH_RULES+=("-p tcp -m multiport --dports ${chunk} -m hashlimit --hashlimit-name sc_sshd${fam} --hashlimit-mode srcip --hashlimit-srcmask ${mask} --hashlimit-above 15/minute --hashlimit-burst 30 -j DROP")
+    done < <(port_chunks "${SSHD_PORTS}")
+    SSH_JUMPS+=("! -i lo -p tcp -m conntrack --ctstate NEW -j ${SSH_CHAIN}")
+  fi
+}
+
+rule_count() {
+  "$1" -w 10 -S "$2" 2>/dev/null | grep -c '^-A' || true
+}
+
+# Chain sesuai harapan: kalau 0 aturan, chain tidak boleh ada; selain itu
+# chain ada dengan jumlah aturan yang sama.
+chain_matches() {
+  local tool="$1" chain="$2" expected="$3"
+  if (( expected == 0 )); then
+    ! "${tool}" -w 10 -S "${chain}" >/dev/null 2>&1
+    return
+  fi
+  "${tool}" -w 10 -S "${chain}" >/dev/null 2>&1 || return 1
+  [[ "$(rule_count "${tool}" "${chain}")" == "${expected}" ]]
+}
+
+# Lepas semua jump parent -> chain. Kembalikan 0 kalau ada yang dilepas.
+remove_jump() {
+  local tool="$1" parent="$2" chain="$3" spec removed=1
+  while IFS= read -r spec; do
+    [[ -n "${spec}" ]] || continue
+    # shellcheck disable=SC2086
+    if "${tool}" -w 10 -D ${spec#-A } >/dev/null 2>&1; then removed=0; fi
+  done < <("${tool}" -w 10 -S "${parent}" 2>/dev/null | grep -E -- "-j ${chain}( |$)" || true)
+  return "${removed}"
+}
+
+# Kembalikan 0 kalau chain memang ada lalu dibuang.
+drop_chain() {
+  local tool="$1" chain="$2"
+  "${tool}" -w 10 -S "${chain}" >/dev/null 2>&1 || return 1
+  "${tool}" -w 10 -F "${chain}" >/dev/null 2>&1 || true
+  "${tool}" -w 10 -X "${chain}" >/dev/null 2>&1 || true
+  return 0
+}
+
+create_chain() {
+  local tool="$1" chain="$2" rule
+  shift 2
+  (( $# > 0 )) || return 0
+  "${tool}" -w 10 -N "${chain}" >/dev/null 2>&1 || "${tool}" -w 10 -F "${chain}" >/dev/null 2>&1 || return 1
+  for rule in "$@"; do
+    # shellcheck disable=SC2086
+    "${tool}" -w 10 -A "${chain}" ${rule} >/dev/null 2>&1 || true
+  done
+  return 0
+}
+
+# Pasang jump yang belum ada di posisi teratas. Kembalikan 0 kalau ada yang dipasang.
+ensure_jumps() {
+  local tool="$1" parent="$2" spec added=1
+  shift 2
+  for spec in "$@"; do
+    # shellcheck disable=SC2086
+    if ! "${tool}" -w 10 -C "${parent}" ${spec} >/dev/null 2>&1; then
+      # shellcheck disable=SC2086
+      "${tool}" -w 10 -I "${parent}" 1 ${spec} >/dev/null 2>&1 && added=0
+    fi
+  done
+  return "${added}"
+}
+
+# Satu keluarga alamat. Urutan aman: jump dilepas sebelum chain dibuang, chain
+# OUT (yang merujuk LOCAL/PRIV) dibuang sebelum LOCAL/PRIV, dan chain dibuat
+# sebelum jump dipasang. Kembalikan 0 kalau ada perubahan.
+apply_family() {
+  local tool="$1" fam="$2" force="$3" changed=1 want_out=0 want_ssh=0 rebuild_out=0 rebuild_ssh=0
+  command -v "${tool}" >/dev/null 2>&1 || return 1
+  "${tool}" -w 10 -S OUTPUT >/dev/null 2>&1 || return 1
+  build_rules "${fam}"
+  (( ${#OUT_JUMPS[@]} > 0 )) && want_out=1
+  (( ${#SSH_JUMPS[@]} > 0 )) && want_ssh=1
+  if (( want_out )); then
+    if [[ "${force}" == "1" ]] \
+       || ! chain_matches "${tool}" "${OUT_CHAIN}" "${#OUT_RULES[@]}" \
+       || ! chain_matches "${tool}" "${LOCAL_CHAIN}" "${#LOCAL_RULES[@]}" \
+       || ! chain_matches "${tool}" "${PRIV_CHAIN}" "${#PRIV_RULES[@]}"; then
+      rebuild_out=1
+    fi
+  fi
+  if (( want_ssh )); then
+    if [[ "${force}" == "1" ]] || ! chain_matches "${tool}" "${SSH_CHAIN}" "${#SSH_RULES[@]}"; then
+      rebuild_ssh=1
+    fi
+  fi
+
+  if (( ! want_out || rebuild_out )); then
+    if remove_jump "${tool}" OUTPUT "${OUT_CHAIN}"; then changed=0; fi
+    if drop_chain "${tool}" "${OUT_CHAIN}"; then changed=0; fi
+    if drop_chain "${tool}" "${LOCAL_CHAIN}"; then changed=0; fi
+    if drop_chain "${tool}" "${PRIV_CHAIN}"; then changed=0; fi
+  fi
+  if (( ! want_ssh || rebuild_ssh )); then
+    if remove_jump "${tool}" INPUT "${SSH_CHAIN}"; then changed=0; fi
+    if drop_chain "${tool}" "${SSH_CHAIN}"; then changed=0; fi
+  fi
+  if (( rebuild_out )); then
+    create_chain "${tool}" "${LOCAL_CHAIN}" "${LOCAL_RULES[@]}" || true
+    create_chain "${tool}" "${PRIV_CHAIN}" "${PRIV_RULES[@]}" || true
+    create_chain "${tool}" "${OUT_CHAIN}" "${OUT_RULES[@]}" || true
+    changed=0
+  fi
+  if (( rebuild_ssh )); then
+    create_chain "${tool}" "${SSH_CHAIN}" "${SSH_RULES[@]}" || true
+    changed=0
+  fi
+  if (( want_out )) && ensure_jumps "${tool}" OUTPUT "${OUT_JUMPS[@]}"; then changed=0; fi
+  if (( want_ssh )) && ensure_jumps "${tool}" INPUT "${SSH_JUMPS[@]}"; then changed=0; fi
+  return "${changed}"
+}
+
+load_inputs() {
+  TUN_GID="$(ensure_group || true)"
+  USERS_FIXED=0
+  [[ -n "${TUN_GID}" ]] && reconcile_users "${TUN_GID}"
+  NOBODY_UID="$(getent passwd nobody 2>/dev/null | cut -d: -f3 || true)"
+  [[ "${NOBODY_UID}" =~ ^[0-9]+$ ]] || NOBODY_UID=""
+  LOCAL_ALLOW="$(csv_ports 53 80 443 "${API_PORT:-8088}" "${SSHWS_UDPGW_PORTS:-7300,7200}")"
+  ABUSE_PORTS="$(csv_ports "${TUNNEL_ABUSE_BLOCK_TCP_PORTS:-3389,5900,5901,5902,445,135,139,25,465,587}")"
+  SSH_OUT_PORTS="$(csv_ports "${SSH_TUNNEL_BLOCK_OUTBOUND_PORTS:-22,2222}")"
+  SSHD_PORTS="$(sshd_ports)"
+}
+
+signature() {
+  local fam
+  {
+    echo "gid=${TUN_GID} nobody=${NOBODY_UID}"
+    for fam in 4 6; do
+      build_rules "${fam}"
+      printf '%s\n' "fam=${fam}" "${LOCAL_RULES[@]}" "${PRIV_RULES[@]}" "${OUT_RULES[@]}" "${OUT_JUMPS[@]}" "${SSH_RULES[@]}" "${SSH_JUMPS[@]}"
+    done
+  } | cksum | awk '{ print $1 "-" $2 }'
+}
+
+state_value() {
+  [[ -f "${STATE_FILE}" ]] || return 0
+  awk -F= -v k="$1" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "${STATE_FILE}" 2>/dev/null || true
+}
+
+write_state() {
+  local body tmp
+  body="SIG=${SIG}
+TUNNEL_GID=${TUN_GID}
+LOCAL_GUARD=$(flag_on "${TUNNEL_LOCAL_GUARD_ENABLE:-1}" && echo 1 || echo 0)
+ADMIN_SSH=$(flag_on "${TUNNEL_ADMIN_SSH_ALLOW:-1}" && echo 1 || echo 0)
+SSH_BRUTE_GUARD=$(flag_on "${SSH_BRUTE_GUARD_ENABLE:-1}" && echo 1 || echo 0)
+SSHD_PORTS=${SSHD_PORTS}
+LOCAL_ALLOW=${LOCAL_ALLOW}"
+  if [[ -f "${STATE_FILE}" && "$(cat "${STATE_FILE}" 2>/dev/null)" == "${body}" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "${STATE_FILE}")" >/dev/null 2>&1 || true
+  tmp="${STATE_FILE}.tmp.$$"
+  printf '%s\n' "${body}" > "${tmp}" && chmod 644 "${tmp}" && mv -f "${tmp}" "${STATE_FILE}"
+}
+
+persist_rules() {
+  if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_apply() {
+  local force=0 changed=1
+  if ! command -v iptables >/dev/null 2>&1; then
+    echo "iptables tidak tersedia."
+    return 1
+  fi
+  load_inputs
+  SIG="$(signature)"
+  [[ "$(state_value SIG)" == "${SIG}" ]] || force=1
+  if apply_family iptables 4 "${force}"; then changed=0; fi
+  if apply_family ip6tables 6 "${force}"; then changed=0; fi
+  write_state
+  if (( changed == 0 )); then persist_rules; fi
+  if (( USERS_FIXED > 0 )); then echo "Akun SSH dipindah ke grup ${GROUP}: ${USERS_FIXED}"; fi
+  return 0
+}
+
+cmd_status() {
+  echo "Pembatas lokal/privat : $( [[ "$(state_value LOCAL_GUARD)" == "1" ]] && echo "AKTIF (mode longgar: tutup hanya Xray 10085 + metadata cloud)" || echo NONAKTIF )"
+  echo "Batas brute force sshd: $( [[ "$(state_value SSH_BRUTE_GUARD)" == "1" ]] && echo "AKTIF (port $(state_value SSHD_PORTS))" || echo NONAKTIF )"
+  echo "Ping/konek akun VPN   : bebas ke VPS ini dan ke luar (ICMP echo lolos)"
+  echo "SSH admin lewat VPN   : $( [[ "$(state_value ADMIN_SSH)" == "1" ]] && echo "DIIZINKAN (port $(state_value SSHD_PORTS), 4/menit)" || echo DITOLAK )"
+}
+
+cmd_clear() {
+  local tool
+  for tool in iptables ip6tables; do
+    command -v "${tool}" >/dev/null 2>&1 || continue
+    "${tool}" -w 10 -S OUTPUT >/dev/null 2>&1 || continue
+    remove_jump "${tool}" OUTPUT "${OUT_CHAIN}"
+    remove_jump "${tool}" INPUT "${SSH_CHAIN}"
+    drop_chain "${tool}" "${OUT_CHAIN}"
+    drop_chain "${tool}" "${LOCAL_CHAIN}"
+    drop_chain "${tool}" "${PRIV_CHAIN}"
+    drop_chain "${tool}" "${SSH_CHAIN}"
+  done
+  rm -f "${STATE_FILE}" >/dev/null 2>&1 || true
+  persist_rules
+}
+
+{ exec 9>"${LOCK_FILE}"; } 2>/dev/null || true
+if command -v flock >/dev/null 2>&1; then
+  flock -w 20 9 >/dev/null 2>&1 || { echo "Pembatas tunnel sedang diproses."; exit 1; }
+fi
+
+case "${1:-status}" in
+  apply) cmd_apply ;;
+  status) cmd_status ;;
+  clear) cmd_clear ;;
+  *)
+    echo "Usage: sc-1forcr-tunnel-guard {apply|status|clear}"
+    exit 1
+    ;;
+esac

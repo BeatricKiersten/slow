@@ -1,0 +1,22 @@
+[Unit]
+Description=SC 1FORCR UDPGW on ${udpgw_bind_addr}:%i
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${udpgw_bin} --listen-addr ${udpgw_bind_addr}:%i --max-clients ${udpgw_max_clients} --max-connections-for-client ${udpgw_max_connections_per_client} --client-socket-sndbuf ${udpgw_client_sndbuf} --loglevel none
+Restart=on-failure
+RestartSec=5
+Nice=5
+CPUWeight=20
+NoNewPrivileges=true
+PrivateTmp=true
+MemoryAccounting=true
+MemoryMax=${udpgw_memory_max}
+TasksMax=512
+LimitNOFILE=16384
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

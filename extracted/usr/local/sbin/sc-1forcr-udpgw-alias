@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+CHAIN="SC1FORCR_UDPGW"
+
+runtime_value() {
+  local key="${1}" fallback="${2:-}" env_file parsed value=""
+  for env_file in /etc/sc-1forcr.env /opt/sc-1forcr/.env; do
+    [[ -r "${env_file}" ]] || continue
+    parsed="$(awk -v key="${key}" 'index($0, key "=")==1 {value=substr($0, length(key)+2)} END {print value}' "${env_file}" 2>/dev/null || true)"
+    [[ -n "${parsed}" ]] && value="${parsed}"
+  done
+  printf '%s' "${value:-${fallback}}"
+}
+
+flag_enabled_local() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on|enable|enabled) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+read_ports() {
+  local raw
+  raw="$(printf '%s' "${SSHWS_UDPGW_PORTS:-7300,7200}" | tr -cd '0-9,')"
+  mapfile -t PORTS < <(printf '%s' "${raw}" | tr ',' '\n' | awk '$1>=1 && $1<=65535 && !seen[$1]++ {print $1}')
+  if (( ${#PORTS[@]} == 0 )); then
+    PORTS=(7300 7200)
+  fi
+  PRIMARY="${PORTS[0]}"
+  ALIASES=("${PORTS[@]:1}")
+}
+
+clear_rules() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  while iptables -w 10 -t nat -C OUTPUT -p tcp -d 127.0.0.1/32 -j "${CHAIN}" >/dev/null 2>&1; do
+    iptables -w 10 -t nat -D OUTPUT -p tcp -d 127.0.0.1/32 -j "${CHAIN}" >/dev/null 2>&1 || break
+  done
+  iptables -w 10 -t nat -F "${CHAIN}" >/dev/null 2>&1 || true
+  iptables -w 10 -t nat -X "${CHAIN}" >/dev/null 2>&1 || true
+}
+
+tcp_connect_ok() {
+  local port="${1:-}"
+  timeout 3 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/${1}"' _ "${port}" >/dev/null 2>&1
+}
+
+apply_rules() {
+  local alias_port port
+  flag_enabled_local "${SSHWS_UDPGW_SINGLE_PROCESS:-1}" || return 2
+  [[ "${SSHWS_UDPGW_BIND_ADDR:-127.0.0.1}" == "127.0.0.1" ]] || return 2
+  (( ${#ALIASES[@]} > 0 )) || return 2
+  command -v iptables >/dev/null 2>&1 || return 2
+
+  systemctl start "sc-1forcr-udpgw@${PRIMARY}.service" >/dev/null 2>&1 || return 1
+  clear_rules
+  iptables -w 10 -t nat -N "${CHAIN}" >/dev/null 2>&1 || return 1
+  for alias_port in "${ALIASES[@]}"; do
+    if ! iptables -w 10 -t nat -A "${CHAIN}" -p tcp --dport "${alias_port}" -j REDIRECT --to-ports "${PRIMARY}" >/dev/null 2>&1; then
+      clear_rules
+      return 1
+    fi
+  done
+  if ! iptables -w 10 -t nat -I OUTPUT 1 -p tcp -d 127.0.0.1/32 -j "${CHAIN}" >/dev/null 2>&1; then
+    clear_rules
+    return 1
+  fi
+
+  for port in "${PORTS[@]}"; do
+    if ! tcp_connect_ok "${port}"; then
+      clear_rules
+      return 1
+    fi
+  done
+  return 0
+}
+
+fallback_multi() {
+  local port
+  clear_rules
+  for port in "${PORTS[@]}"; do
+    systemctl enable "sc-1forcr-udpgw@${port}.service" >/dev/null 2>&1 || true
+    systemctl start "sc-1forcr-udpgw@${port}.service" >/dev/null 2>&1 || true
+  done
+  logger -t sc-1forcr-udpgw "Alias port gagal/tidak didukung; fallback ke proses UDPGW per port." || true
+}
+
+SSHWS_UDPGW_PORTS="$(runtime_value SSHWS_UDPGW_PORTS "${SSHWS_UDPGW_PORTS:-7300,7200}")"
+SSHWS_UDPGW_SINGLE_PROCESS="$(runtime_value SSHWS_UDPGW_SINGLE_PROCESS "${SSHWS_UDPGW_SINGLE_PROCESS:-1}")"
+SSHWS_UDPGW_BIND_ADDR="$(runtime_value SSHWS_UDPGW_BIND_ADDR "${SSHWS_UDPGW_BIND_ADDR:-127.0.0.1}")"
+declare -a PORTS=() ALIASES=()
+PRIMARY=""
+read_ports
+
+case "${1:-apply}" in
+  apply)
+    apply_rules
+    ;;
+  apply-or-fallback)
+    if ! apply_rules; then
+      fallback_multi
+    fi
+    ;;
+  clear)
+    clear_rules
+    ;;
+  fallback)
+    fallback_multi
+    ;;
+  *)
+    echo "Usage: $0 {apply|apply-or-fallback|clear|fallback}" >&2
+    exit 2
+    ;;
+esac

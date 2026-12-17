@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -u
+
+ENV_FILE="/etc/sc-1forcr.env"
+BACKUP_DIR="/var/backups/sc-1forcr/dns"
+DNS_TEST_HOSTS=(deb.debian.org github.com ipinfo.io)
+
+guard_enabled() {
+  local raw="1"
+  if [[ -r "${ENV_FILE}" ]]; then
+    raw="$(sed -n 's/^DNS_GUARD_ENABLE=//p' "${ENV_FILE}" | tail -n1 | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    [[ -z "${raw}" ]] && raw="1"
+  fi
+  case "${raw}" in
+    0|false|no|off) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+dns_resolution_healthy() {
+  local host
+  for host in "${DNS_TEST_HOSTS[@]}"; do
+    if timeout 6 getent ahostsv4 "${host}" 2>/dev/null |
+      grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]'; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+dns_guard_log() {
+  logger -t sc-1forcr-dns-guard -- "$*" 2>/dev/null || true
+  printf '[dns-guard] %s\n' "$*" >&2
+}
+
+recovery_resolver_configured() {
+  if [[ -r /etc/resolv.conf ]] &&
+     grep -qE '^[[:space:]]*nameserver[[:space:]]+8\.8\.8\.8([[:space:]]|$)' /etc/resolv.conf &&
+     grep -qE '^[[:space:]]*nameserver[[:space:]]+1\.1\.1\.1([[:space:]]|$)' /etc/resolv.conf; then
+    return 0
+  fi
+  if [[ -r /etc/systemd/resolved.conf.d/sc-1forcr-dns.conf ]] &&
+     grep -qF 'DNS=8.8.8.8 1.1.1.1' /etc/systemd/resolved.conf.d/sc-1forcr-dns.conf; then
+    return 0
+  fi
+  return 1
+}
+
+backup_resolver() {
+  local stamp
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${BACKUP_DIR}"
+  if [[ -e /etc/resolv.conf || -L /etc/resolv.conf ]]; then
+    cp -a /etc/resolv.conf "${BACKUP_DIR}/resolv.conf.${stamp}.link" 2>/dev/null || true
+    cp -L /etc/resolv.conf "${BACKUP_DIR}/resolv.conf.${stamp}.content" 2>/dev/null || true
+  fi
+}
+
+write_static_resolver() {
+  rm -f /etc/resolv.conf || return 1
+  cat > /etc/resolv.conf <<'RESOLV_CONF_EOF'
+nameserver 8.8.8.8
+nameserver 1.1.1.1
+options timeout:2 attempts:3 rotate single-request-reopen
+RESOLV_CONF_EOF
+  chmod 644 /etc/resolv.conf || true
+}
+
+repair_resolver() {
+  if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+    mkdir -p /etc/systemd/resolved.conf.d
+    cat > /etc/systemd/resolved.conf.d/sc-1forcr-dns.conf <<'RESOLVED_CONF_EOF'
+[Resolve]
+DNS=8.8.8.8 1.1.1.1
+FallbackDNS=1.1.1.1 8.8.8.8
+DNSSEC=no
+Domains=~.
+RESOLVED_CONF_EOF
+    if systemctl restart systemd-resolved; then
+      if [[ -e /run/systemd/resolve/stub-resolv.conf ]]; then
+        ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+        return 0
+      fi
+      if [[ -e /run/systemd/resolve/resolv.conf ]]; then
+        ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf
+        return 0
+      fi
+    fi
+    dns_guard_log "systemd-resolved tidak menyediakan resolv.conf; gunakan resolver statis."
+  fi
+  write_static_resolver
+}
+
+main() {
+  guard_enabled || exit 0
+  dns_resolution_healthy && exit 0
+
+  sleep 3
+  dns_resolution_healthy && exit 0
+
+  if recovery_resolver_configured; then
+    dns_guard_log "DNS tetap gagal walau resolver pemulihan sudah aktif; periksa koneksi dan firewall provider."
+    exit 1
+  fi
+
+  dns_guard_log "Resolusi DNS gagal dua kali; backup dan pasang resolver pemulihan."
+  backup_resolver
+  if ! repair_resolver; then
+    dns_guard_log "Gagal menulis konfigurasi resolver pemulihan."
+    exit 1
+  fi
+
+  sleep 2
+  if dns_resolution_healthy; then
+    dns_guard_log "DNS pulih menggunakan 8.8.8.8 dan 1.1.1.1."
+    exit 0
+  fi
+
+  dns_guard_log "Resolver sudah diperbaiki tetapi tes DNS masih gagal; periksa firewall UDP/TCP 53 provider."
+  exit 1
+}
+
+main "$@"

@@ -1,0 +1,538 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+for env_file in /etc/sc-1forcr.env /opt/sc-1forcr/.env; do
+  if [[ -f "${env_file}" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${env_file}" >/dev/null 2>&1 || true
+    set +a
+  fi
+done
+
+mode="${1:-list}"
+db_path="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+access_log="${XRAY_ACCESS_LOG:-/var/log/xray/access.log}"
+if [[ "${mode}" == "capabilities" ]]; then
+  printf '%s\n' 'rows-v3'
+  exit 0
+fi
+recovery_h="$(echo "${XRAY_LIVE_RECOVERY_HOURS:-72}" | tr -cd '0-9')"
+log_max="$(echo "${XRAY_LIVE_LOG_MAX_LINES:-30000}" | tr -cd '0-9')"
+native_poll="$(echo "${XRAY_LIVE_NATIVE_POLL_SECONDS:-15}" | tr -cd '0-9')"
+state_dir="${XRAY_LIVE_STATE_DIR:-/run/sc-1forcr}"
+state_file="${XRAY_LIVE_STATE_FILE:-${state_dir}/xray-live.map}"
+cursor_file="${XRAY_LIVE_CURSOR_FILE:-${state_dir}/xray-live.cursor}"
+native_cache_file="${XRAY_LIVE_NATIVE_CACHE_FILE:-${state_dir}/xray-live.native}"
+native_support_file="${XRAY_LIVE_NATIVE_SUPPORT_FILE:-${state_dir}/xray-live.native-support}"
+ip_state_file="${XRAY_LIVE_IP_STATE_FILE:-${state_dir}/xray-live.ips}"
+schema_file="${XRAY_LIVE_SCHEMA_FILE:-${state_dir}/xray-live.schema}"
+lock_file="${state_dir}/xray-live.lock"
+ip_ttl="$(echo "${XRAY_LIVE_IP_TTL_SECONDS:-90}" | tr -cd '0-9')"
+tracker_schema="6"
+
+[[ -z "${recovery_h}" || "${recovery_h}" -lt 1 || "${recovery_h}" -gt 168 ]] && recovery_h="72"
+[[ -z "${log_max}" || "${log_max}" -lt 2000 || "${log_max}" -gt 100000 ]] && log_max="30000"
+[[ -z "${native_poll}" || "${native_poll}" -lt 5 || "${native_poll}" -gt 300 ]] && native_poll="15"
+[[ -z "${ip_ttl}" || "${ip_ttl}" -lt 60 || "${ip_ttl}" -gt 86400 ]] && ip_ttl="90"
+
+mkdir -p "${state_dir}" >/dev/null 2>&1 || exit 0
+chmod 700 "${state_dir}" >/dev/null 2>&1 || true
+exec 9>"${lock_file}"
+if command -v flock >/dev/null 2>&1; then
+  flock -w 2 9 >/dev/null 2>&1 || exit 0
+fi
+
+stored_schema="$(tr -d '[:space:]' 2>/dev/null < "${schema_file}" || true)"
+if [[ "${stored_schema}" != "${tracker_schema}" ]]; then
+  # Cursor V.1FSC.19 mungkin sudah maju saat mapping port gagal. Hapus hanya
+  # state runtime agar helper melakukan recovery access.log penuh satu kali.
+  rm -f -- "${state_file}" "${cursor_file}" "${native_cache_file}" "${ip_state_file}" >/dev/null 2>&1 || true
+  schema_tmp="${schema_file}.$$"
+  printf '%s\n' "${tracker_schema}" > "${schema_tmp}"
+  chmod 600 "${schema_tmp}" >/dev/null 2>&1 || true
+  mv -f "${schema_tmp}" "${schema_file}" >/dev/null 2>&1 || true
+fi
+
+tmp_dir="$(mktemp -d "${state_dir}/xray-live.XXXXXX")" || exit 0
+trap 'rm -rf -- "${tmp_dir}"' EXIT
+active_map="${tmp_dir}/active.map"
+events_raw="${tmp_dir}/events.raw"
+events="${tmp_dir}/events"
+old_map="${tmp_dir}/old.map"
+new_map="${tmp_dir}/new.map"
+db_users="${tmp_dir}/db-users"
+session_rows="${tmp_dir}/sessions"
+native_users="${tmp_dir}/native-users"
+all_sessions="${tmp_dir}/all-sessions"
+ip_events="${tmp_dir}/ip-events"
+old_ip_state="${tmp_dir}/old-ip-state"
+new_ip_state="${tmp_dir}/new-ip-state"
+: > "${active_map}"
+: > "${events_raw}"
+: > "${events}"
+: > "${ip_events}"
+: > "${db_users}"
+: > "${session_rows}"
+: > "${native_users}"
+
+# Baca hanya byte access.log yang baru. Saat boot/rotasi, lakukan recovery
+# terbatas agar sesi yang sudah berjalan sebelum update tetap dapat dipetakan.
+recovery_scan="1"
+log_inode="0"
+log_size="0"
+cursor_inode="0"
+cursor_size="0"
+if [[ -f "${access_log}" ]]; then
+  log_inode="$(stat -c %i "${access_log}" 2>/dev/null || echo 0)"
+  log_size="$(stat -c %s "${access_log}" 2>/dev/null || echo 0)"
+  if [[ -f "${cursor_file}" ]]; then
+    IFS='|' read -r cursor_inode cursor_size < "${cursor_file}" || true
+  fi
+  [[ "${log_inode}" =~ ^[0-9]+$ ]] || log_inode="0"
+  [[ "${log_size}" =~ ^[0-9]+$ ]] || log_size="0"
+  [[ "${cursor_inode}" =~ ^[0-9]+$ ]] || cursor_inode="0"
+  [[ "${cursor_size}" =~ ^[0-9]+$ ]] || cursor_size="0"
+
+  if [[ "${log_inode}" != "0" && "${log_inode}" == "${cursor_inode}" && "${log_size}" -ge "${cursor_size}" ]]; then
+    recovery_scan="0"
+    if [[ "${log_size}" -gt "${cursor_size}" ]]; then
+      tail -c "+$((cursor_size + 1))" "${access_log}" > "${events_raw}" 2>/dev/null || true
+    fi
+  else
+    tail -n "${log_max}" "${access_log}" > "${events_raw}" 2>/dev/null || true
+  fi
+
+  cursor_tmp="${tmp_dir}/cursor"
+  printf '%s|%s\n' "${log_inode}" "${log_size}" > "${cursor_tmp}"
+  chmod 600 "${cursor_tmp}" >/dev/null 2>&1 || true
+  mv -f "${cursor_tmp}" "${cursor_file}" >/dev/null 2>&1 || true
+fi
+
+now_ts="$(date +%s 2>/dev/null || echo 0)"
+[[ "${now_ts}" =~ ^[0-9]+$ ]] || now_ts="0"
+recovery_cutoff=$(( now_ts - (recovery_h * 3600) ))
+(( recovery_cutoff < 0 )) && recovery_cutoff=0
+
+awk -v recovery="${recovery_scan}" -v cutoff="${recovery_cutoff}" -v now="${now_ts}" -v ipout="${ip_events}" '
+  function trim(v) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v);
+    return v;
+  }
+  function line_ts(line, stamp) {
+    if (line ~ /^[0-9][0-9][0-9][0-9]\/[0-9][0-9]\/[0-9][0-9][[:space:]]+[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) {
+      stamp=substr(line, 1, 19);
+      gsub(/[\/:]/, " ", stamp);
+      gsub(/[[:space:]]+/, " ", stamp);
+      return mktime(stamp);
+    }
+    return 0;
+  }
+  function source_port(v, p) {
+    v=trim(v);
+    if (v ~ /^\[/) sub(/^.*\]:/, "", v);
+    else sub(/^.*:/, "", v);
+    p=v; sub(/[^0-9].*$/, "", p);
+    return (p ~ /^[0-9]+$/ && p+0>=1 && p+0<=65535 ? p : "");
+  }
+  function source_host(v, h) {
+    v=trim(v);
+    sub(/^(tcp|udp):/, "", v);
+    if (v ~ /^\[/) {
+      h=v; sub(/^\[/, "", h); sub(/\](:[0-9]+)?$/, "", h);
+    } else {
+      h=v; sub(/:[0-9]+$/, "", h);
+    }
+    h=tolower(h);
+    if (h=="" || h=="::" || h=="::1" || h=="localhost") return "-";
+    if (h ~ /^127(\.|$)/ || h ~ /^::ffff:127(\.|$)/) return "-";
+    return h;
+  }
+  {
+    ts=line_ts($0);
+    if (recovery=="1" && ts>0 && ts<cutoff) next;
+    user=""; src="";
+    if (match($0, /"email":"[^"]+"/)) {
+      user=substr($0, RSTART+9, RLENGTH-10);
+    } else if (match($0, /email:[[:space:]]*[^[:space:]]+/)) {
+      user=substr($0, RSTART, RLENGTH); sub(/^email:[[:space:]]*/, "", user);
+    } else if (match($0, /"user":"[^"]+"/)) {
+      user=substr($0, RSTART+8, RLENGTH-9);
+    } else if (match($0, /user:[[:space:]]*[^[:space:]]+/)) {
+      user=substr($0, RSTART, RLENGTH); sub(/^user:[[:space:]]*/, "", user);
+    }
+    if (match($0, /"source":"[^"]+"/)) {
+      src=substr($0, RSTART+10, RLENGTH-11);
+    } else if (match($0, /from[[:space:]]+[^[:space:]]+/)) {
+      src=substr($0, RSTART, RLENGTH); sub(/^from[[:space:]]+/, "", src);
+    }
+    user=tolower(trim(user)); ip=source_host(src);
+    if (user !~ /^[a-z0-9._-]+$/) next;
+    if (ip!="-") print user "|" ip "|" (ts>0 ? ts : now) >> ipout;
+    port=source_port(src);
+    if (port=="") next;
+    # Baris access log berurutan; assignment terakhir adalah pemetaan terbaru
+    # jika kernel memakai ulang ephemeral port yang sama.
+    latest_user[port]=user;
+    latest_ip[port]=source_host(src);
+    latest_ts[port]=ts;
+  }
+  END {
+    for (port in latest_user)
+      print port "|" latest_user[port] "|" latest_ip[port] "|" latest_ts[port];
+  }
+' "${events_raw}" > "${events}" || true
+
+if [[ -f "${ip_state_file}" ]]; then
+  cp -f "${ip_state_file}" "${old_ip_state}" 2>/dev/null || : > "${old_ip_state}"
+else
+  : > "${old_ip_state}"
+fi
+awk -F'|' -v now="${now_ts}" -v ttl="${ip_ttl}" '
+  $1 ~ /^[a-z0-9._-]+$/ && $2!="" && $2!="-" && $3 ~ /^[0-9]+$/ {
+    key=tolower($1) SUBSEP tolower($2); ts=$3+0;
+    if (!(key in latest) || ts>latest[key]) latest[key]=ts;
+  }
+  END {
+    cutoff=now-ttl;
+    for (key in latest) {
+      if (latest[key] < cutoff) continue;
+      split(key, a, SUBSEP);
+      print a[1] "|" a[2] "|" latest[key];
+    }
+  }
+' "${old_ip_state}" "${ip_events}" | sort -t'|' -k1,1 -k2,2 > "${new_ip_state}" || true
+chmod 600 "${new_ip_state}" >/dev/null 2>&1 || true
+mv -f "${new_ip_state}" "${ip_state_file}" >/dev/null 2>&1 || true
+
+# Snapshot socket diambil setelah access.log supaya koneksi yang baru muncul
+# di antara dua langkah tidak kehilangan event akibat cursor sudah maju.
+ss -Htnp state established 2>/dev/null | awk '
+  function port_of(v, s,n,a,p) {
+    s=v; gsub(/^\[/, "", s); gsub(/\]$/, "", s);
+    n=split(s, a, ":"); p=a[n];
+    return (p ~ /^[0-9]+$/ && p+0>=1 && p+0<=65535 ? p : "");
+  }
+  function first_pid(line, p) {
+    if (match(line, /pid=[0-9]+/)) {
+      p=substr(line, RSTART+4, RLENGTH-4);
+      if (p ~ /^[0-9]+$/) return p;
+    }
+    return "";
+  }
+  BEGIN {
+    proto[10001]="vmess"; proto[11001]="vmess"; proto[10004]="vmess";
+    proto[10002]="vless"; proto[11002]="vless"; proto[10005]="vless"; proto[12002]="vless";
+    proto[10003]="trojan"; proto[11003]="trojan"; proto[10006]="trojan";
+  }
+  {
+    # Hindari mengambil endpoint nginx/HAProxy pada sisi seberang socket.
+    if ($0 !~ /\(\("xray"/ && $0 !~ /users:\(\("xray"/) next;
+    l=$3; r=$4;
+    if (port_of(l)=="" || port_of(r)=="") { l=$4; r=$5; }
+    lp=port_of(l); rp=port_of(r); pid=first_pid($0);
+    if (lp in proto) client=rp;
+    else if (rp in proto) { client=lp; lp=rp; }
+    else next;
+    if (client ~ /^[0-9]+$/ && client+0>=1 && client+0<=65535)
+      print client "|" pid "|" proto[lp];
+  }
+' | sort -t'|' -k1,1n -k3,3 -u > "${active_map}" || true
+
+if [[ -f "${state_file}" ]]; then
+  cp -f "${state_file}" "${old_map}" 2>/dev/null || : > "${old_map}"
+else
+  : > "${old_map}"
+fi
+
+awk -F'|' '
+  FILENAME==ARGV[1] {
+    if ($1 ~ /^[0-9]+$/ && $3 ~ /^(vmess|vless|trojan)$/) {
+      active_pid[$1]=$2; active_proto[$1]=$3;
+    }
+    next;
+  }
+  FILENAME==ARGV[2] {
+    port=$1; pid=$2; proto=$3; user=tolower($4); ip=$5;
+    if (!(port in active_proto) || active_proto[port]!=proto || user !~ /^[a-z0-9._-]+$/) next;
+    ap=active_pid[port];
+    if (ap!="" && pid!="" && ap!=pid) next;
+    state_pid[port]=(ap!="" ? ap : pid);
+    state_proto[port]=proto; state_user[port]=user; state_ip[port]=(ip!="" ? ip : "-");
+    next;
+  }
+  FILENAME==ARGV[3] {
+    port=$1; user=tolower($2); ip=$3;
+    if (!(port in active_proto) || user !~ /^[a-z0-9._-]+$/) next;
+    state_pid[port]=active_pid[port]; state_proto[port]=active_proto[port];
+    state_user[port]=user; state_ip[port]=(ip!="" ? ip : "-");
+  }
+  END {
+    for (port in state_user) {
+      if (!(port in active_proto) || state_proto[port]!=active_proto[port]) continue;
+      print port "|" state_pid[port] "|" state_proto[port] "|" state_user[port] "|" state_ip[port];
+    }
+  }
+' "${active_map}" "${old_map}" "${events}" | sort -t'|' -k1,1n > "${new_map}" || true
+
+# Validasi protocol+username terhadap DB agar email liar dari log tidak ikut
+# ke dashboard/notifikasi.
+if command -v sqlite3 >/dev/null 2>&1 && [[ -f "${db_path}" ]]; then
+  sqlite3 -separator '|' "${db_path}" "
+    SELECT 'vmess', LOWER(username) FROM account_vmesses WHERE TRIM(COALESCE(username,''))<>''
+    UNION ALL SELECT 'vless', LOWER(username) FROM account_vlesses WHERE TRIM(COALESCE(username,''))<>''
+    UNION ALL SELECT 'trojan', LOWER(username) FROM account_trojans WHERE TRIM(COALESCE(username,''))<>'';
+  " > "${db_users}" 2>/dev/null || true
+fi
+if [[ -s "${db_users}" ]]; then
+  awk -F'|' '
+    NR==FNR { allow[$1 SUBSEP tolower($2)]=1; next }
+    (($3 SUBSEP tolower($4)) in allow) { print }
+  ' "${db_users}" "${new_map}" > "${new_map}.filtered" || true
+  mv -f "${new_map}.filtered" "${new_map}" >/dev/null 2>&1 || true
+fi
+
+chmod 600 "${new_map}" >/dev/null 2>&1 || true
+mv -f "${new_map}" "${state_file}" >/dev/null 2>&1 || true
+awk -F'|' '$1 ~ /^[0-9]+$/ && $3 ~ /^(vmess|vless|trojan)$/ && $4 ~ /^[a-z0-9._-]+$/ {
+  print $3 "|" $4 "|socket:" $1 "|" ($5!="" ? $5 : "-");
+}' "${state_file}" > "${session_rows}" 2>/dev/null || true
+
+# Native stats hanya dipakai jika core memang mendukung. Pada topologi
+# nginx/HAProxy -> Xray via loopback, native map memang kosong sehingga
+# stateful socket tracker di atas tetap menjadi sumber utama.
+xray_bin=""
+for candidate in /usr/local/bin/xray /usr/bin/xray "$(command -v xray 2>/dev/null || true)"; do
+  if [[ -n "${candidate}" && -x "${candidate}" ]]; then xray_bin="${candidate}"; break; fi
+done
+xray_supports_online="0"
+if [[ -n "${xray_bin}" ]]; then
+  xray_bin_mtime="$(stat -c %Y "${xray_bin}" 2>/dev/null || echo 0)"
+  cached_bin_mtime="0"; cached_support=""
+  if [[ -f "${native_support_file}" ]]; then
+    IFS='|' read -r cached_bin_mtime cached_support < "${native_support_file}" || true
+  fi
+  if [[ "${cached_bin_mtime}" == "${xray_bin_mtime}" && "${cached_support}" =~ ^[01]$ ]]; then
+    xray_supports_online="${cached_support}"
+  else
+    xray_ver="$("${xray_bin}" version 2>/dev/null | head -n1 || true)"
+    xray_ver="$(printf '%s\n' "${xray_ver}" | sed -nE 's/^.*Xray[[:space:]]+v?([0-9]+\.[0-9]+(\.[0-9]+)?).*$/\1/p' | head -n1)"
+    IFS='.' read -r ver_major ver_minor ver_patch <<< "${xray_ver:-0.0.0}"
+    ver_major="${ver_major:-0}"; ver_minor="${ver_minor:-0}"; ver_patch="${ver_patch:-0}"
+    if [[ "${ver_major}" =~ ^[0-9]+$ && "${ver_minor}" =~ ^[0-9]+$ && "${ver_patch}" =~ ^[0-9]+$ ]]; then
+      if (( ver_major > 24 || (ver_major == 24 && (ver_minor > 11 || (ver_minor == 11 && ver_patch >= 5))) )); then
+        xray_supports_online="1"
+      fi
+    fi
+    support_tmp="${tmp_dir}/native-support"
+    printf '%s|%s\n' "${xray_bin_mtime}" "${xray_supports_online}" > "${support_tmp}"
+    chmod 600 "${support_tmp}" >/dev/null 2>&1 || true
+    mv -f "${support_tmp}" "${native_support_file}" >/dev/null 2>&1 || true
+  fi
+fi
+if [[ "${xray_supports_online}" == "1" && -x "${xray_bin}" ]] && command -v jq >/dev/null 2>&1; then
+  native_cache_mtime="$(stat -c %Y "${native_cache_file}" 2>/dev/null || echo 0)"
+  [[ "${native_cache_mtime}" =~ ^[0-9]+$ ]] || native_cache_mtime="0"
+  if (( now_ts <= 0 || native_cache_mtime <= 0 || (now_ts - native_cache_mtime) >= native_poll )); then
+    native_tmp="${tmp_dir}/native.new"
+    if "${xray_bin}" api statsgetallonlineusers --server=127.0.0.1:10085 --timeout=2 2>/dev/null \
+      | jq -r '.users[]? // empty' 2>/dev/null \
+      | tr '[:upper:]' '[:lower:]' \
+      | awk '/^[a-z0-9._-]+$/' | sort -u > "${native_tmp}"; then
+      chmod 600 "${native_tmp}" >/dev/null 2>&1 || true
+      mv -f "${native_tmp}" "${native_cache_file}" >/dev/null 2>&1 || true
+    fi
+  fi
+  cp -f "${native_cache_file}" "${native_users}" 2>/dev/null || true
+fi
+
+awk -F'|' '
+  FILENAME==ARGV[1] {
+    print; have[$1 SUBSEP $2]=1; next;
+  }
+  FILENAME==ARGV[2] {
+    proto=tolower($1); user=tolower($2);
+    if (proto ~ /^(vmess|vless|trojan)$/ && user ~ /^[a-z0-9._-]+$/) {
+      db_count[user]++; db_proto[user]=proto;
+    }
+    next;
+  }
+  FILENAME==ARGV[3] {
+    user=tolower($1);
+    if (user !~ /^[a-z0-9._-]+$/ || db_count[user]!=1) next;
+    proto=db_proto[user]; key=proto SUBSEP user;
+    if (!(key in have)) print proto "|" user "|native:" user "|-";
+  }
+' "${session_rows}" "${db_users}" "${native_users}" > "${all_sessions}" || true
+
+# X-Forwarded-For membuat Xray mencatat IP asli dengan port 0 sehingga tidak
+# bisa dipasangkan ke ephemeral port. Kaitkan hanya IP terbaru dan hanya bila
+# akun masih mempunyai sesi hidup; daftar lainnya tetap histori di mode ips.
+awk -F'|' '
+  FILENAME==ARGV[1] {
+    proto=tolower($1); user=tolower($2);
+    if (proto !~ /^(vmess|vless|trojan)$/ || user !~ /^[a-z0-9._-]+$/) next;
+    key=user SUBSEP proto;
+    if (!(key in active_seen)) { active_seen[key]=1; active_count[user]++; active_proto[user]=proto; }
+    next;
+  }
+  FILENAME==ARGV[2] {
+    user=tolower($1); ip=tolower($2); ts=$3+0;
+    if (user !~ /^[a-z0-9._-]+$/ || ip=="" || ip=="-" || ts<=0) next;
+    if (!(user in latest_ts) || ts>=latest_ts[user]) {
+      latest_ts[user]=ts; latest_ip[user]=ip;
+    }
+  }
+  END {
+    for (user in latest_ip) {
+      if (active_count[user]!=1) continue;
+      proto=active_proto[user]; ip=latest_ip[user];
+      print proto "|" user "|ip:" ip "|" ip;
+    }
+  }
+' "${all_sessions}" "${ip_state_file}" >> "${all_sessions}" || true
+
+case "${mode}" in
+  raw)
+    cat "${state_file}" 2>/dev/null || true
+    ;;
+  raw-ip|ips)
+    cat "${ip_state_file}" 2>/dev/null || true
+    ;;
+  rows)
+    awk -F'|' '
+      function usable_ip(v) {
+        v=tolower(v);
+        if (v=="" || v=="-" || v=="::" || v=="::1" || v=="localhost") return 0;
+        if (v ~ /^(tcp|udp):/) return 0;
+        if (v ~ /^127(\.|$)/ || v ~ /^::ffff:127(\.|$)/) return 0;
+        return (v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || v ~ /^[0-9a-f:]+$/);
+      }
+      $1 ~ /^(vmess|vless|trojan)$/ && $2 ~ /^[a-z0-9._-]+$/ && $3!="" {
+        key=$1 SUBSEP $2; seen[key]=1;
+        sk=$1 SUBSEP $2 SUBSEP $3;
+        if (sk in session_seen) next;
+        session_seen[sk]=1;
+        if ($3 !~ /^ip:/) count[key]++;
+        if (usable_ip($4)) lastip[key]=$4;
+      }
+      END {
+        for (key in seen) {
+          split(key, a, SUBSEP);
+          printf "%s|%s|%d|%s\n", a[1], a[2], (key in count ? count[key] : 0), (key in lastip ? lastip[key] : "TIDAK_TERDETEKSI");
+        }
+      }
+    ' "${all_sessions}" | sort -t'|' -k1,1 -k2,2
+    ;;
+  rows-v2)
+    # proto|username|socket_aktif|ip_terverifikasi|last_ip|visibility
+    # Socket hanya indikator aktivitas. Multi-login harus memakai IP sumber
+    # non-loopback atau credential slot, bukan jumlah socket.
+    awk -F'|' '
+      function usable_ip(v) {
+        v=tolower(v);
+        if (v=="" || v=="-" || v=="::" || v=="::1" || v=="localhost") return 0;
+        if (v ~ /^(tcp|udp):/) return 0;
+        if (v ~ /^127(\.|$)/ || v ~ /^::ffff:127(\.|$)/) return 0;
+        return (v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || v ~ /^[0-9a-f:]+$/);
+      }
+      $1 ~ /^(vmess|vless|trojan)$/ && $2 ~ /^[a-z0-9._-]+$/ && $3!="" {
+        key=$1 SUBSEP $2; seen[key]=1; sk=key SUBSEP $3;
+        if (!(sk in session_seen)) {
+          session_seen[sk]=1;
+          if ($3 !~ /^ip:/) sockets[key]++;
+        }
+        if (usable_ip($4)) {
+          ik=key SUBSEP tolower($4);
+          if (!(ik in ip_seen)) { ip_seen[ik]=1; ips[key]++; }
+          lastip[key]=$4;
+        }
+      }
+      END {
+        for (key in seen) {
+          split(key, a, SUBSEP);
+          socketc=(key in sockets ? sockets[key] : 0);
+          ipc=(key in ips ? ips[key] : 0);
+          lip=(key in lastip ? lastip[key] : "TIDAK_TERDETEKSI");
+          visibility=(ipc > 0 ? "SOURCE_IP_ACTIVE" : "PROXY_LOCAL");
+          printf "%s|%s|%d|%d|%s|%s\n", a[1], a[2], socketc, ipc, lip, visibility;
+        }
+      }
+    ' "${all_sessions}" | sort -t'|' -k1,1 -k2,2
+    ;;
+  rows-v3)
+    # proto|username|socket_aktif|ip_aktif|ip_recent|last_ip|visibility
+    awk -F'|' '
+      function usable_ip(v) {
+        v=tolower(v);
+        if (v=="" || v=="-" || v=="::" || v=="::1" || v=="localhost") return 0;
+        if (v ~ /^(tcp|udp):/) return 0;
+        if (v ~ /^127(\.|$)/ || v ~ /^::ffff:127(\.|$)/) return 0;
+        return (v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || v ~ /^[0-9a-f:]+$/);
+      }
+      FILENAME==ARGV[1] {
+        proto=tolower($1); user=tolower($2);
+        if (proto !~ /^(vmess|vless|trojan)$/ || user !~ /^[a-z0-9._-]+$/ || $3=="") next;
+        key=proto SUBSEP user; seen[key]=1;
+        if (!(key in user_active_seen)) { user_active_seen[key]=1; active_proto_count[user]++; active_proto[user]=proto; }
+        sk=key SUBSEP $3;
+        if (!(sk in session_seen)) {
+          session_seen[sk]=1;
+          if ($3 !~ /^ip:/) sockets[key]++;
+        }
+        if (usable_ip($4)) {
+          ik=key SUBSEP tolower($4);
+          if (!(ik in active_ip_seen)) { active_ip_seen[ik]=1; active_ips[key]++; }
+          active_lastip[key]=$4;
+        }
+        next;
+      }
+      FILENAME==ARGV[2] {
+        proto=tolower($1); user=tolower($2);
+        if (proto ~ /^(vmess|vless|trojan)$/ && user ~ /^[a-z0-9._-]+$/) {
+          db_proto_count[user]++; db_proto[user]=proto;
+        }
+        next;
+      }
+      FILENAME==ARGV[3] {
+        user=tolower($1); ip=tolower($2); ts=$3+0;
+        if (user !~ /^[a-z0-9._-]+$/ || !usable_ip(ip)) next;
+        proto="";
+        if (active_proto_count[user]==1) proto=active_proto[user];
+        else if (db_proto_count[user]==1) proto=db_proto[user];
+        if (proto=="") next;
+        key=proto SUBSEP user; seen[key]=1; ik=key SUBSEP ip;
+        if (!(ik in recent_ip_seen)) { recent_ip_seen[ik]=1; recent_ips[key]++; }
+        if (!(key in recent_last_ts) || ts>=recent_last_ts[key]) {
+          recent_last_ts[key]=ts; recent_lastip[key]=ip;
+        }
+      }
+      END {
+        for (key in seen) {
+          split(key, a, SUBSEP);
+          socketc=(key in sockets ? sockets[key] : 0);
+          activec=(key in active_ips ? active_ips[key] : 0);
+          recentc=(key in recent_ips ? recent_ips[key] : activec);
+          lip=(key in recent_lastip ? recent_lastip[key] : (key in active_lastip ? active_lastip[key] : "TIDAK_TERDETEKSI"));
+          visibility=(activec > 0 ? "SOURCE_IP_ACTIVE" : (recentc > 0 ? "SOURCE_IP_RECENT" : "PROXY_LOCAL"));
+          printf "%s|%s|%d|%d|%d|%s|%s\n", a[1], a[2], socketc, activec, recentc, lip, visibility;
+        }
+      }
+    ' "${all_sessions}" "${db_users}" "${ip_state_file}" | sort -t'|' -k1,1 -k2,2
+    ;;
+  refresh)
+    ;;
+  *)
+    awk -F'|' '
+      $2 ~ /^[a-z0-9._-]+$/ && $3!="" {
+        seen[$2]=1;
+        sk=$2 SUBSEP $1 SUBSEP $3;
+        if (!(sk in session_seen)) {
+          session_seen[sk]=1;
+          if ($3 !~ /^ip:/) count[$2]++;
+        }
+      }
+      END { for (u in seen) printf "%s(%d)\n", u, (u in count && count[u]>0 ? count[u] : 1); }
+    ' "${all_sessions}" | sort
+    ;;
+esac

@@ -1,0 +1,19 @@
+[Unit]
+Description=Check SC 1FORCR online account notifier every 15 minutes (report every ${notify_interval_h} hours)
+
+[Timer]
+# Timer hanya memeriksa. Jadwal kirim ${notify_interval_h} jam dijaga script lewat stempel
+# /var/lib/sc-1forcr/online-notify.last, jadi kiriman gagal dicoba lagi di cek
+# berikutnya dan restart timer saat update tidak menggeser jadwal kirim.
+# OnBootSec wajib ada: setelah reboot service belum pernah jalan, jadi
+# OnUnitInactiveSec belum punya acuan, dan OnActiveSec direset tiap daemon-reload.
+OnBootSec=10min
+OnActiveSec=10min
+OnUnitInactiveSec=15min
+AccuracySec=1min
+RandomizedDelaySec=0
+Persistent=false
+Unit=sc-1forcr-online-notify.service
+
+[Install]
+WantedBy=timers.target

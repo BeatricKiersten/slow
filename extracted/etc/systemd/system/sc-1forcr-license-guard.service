@@ -1,0 +1,12 @@
+[Unit]
+Description=SC 1FORCR Signed License Lease Guard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-license-guard refresh-enforce --force
+TimeoutStartSec=45
+Nice=5
+NoNewPrivileges=true
+PrivateTmp=true

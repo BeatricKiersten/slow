@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh and enforce SC 1FORCR signed license lease
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=${refresh_min}min
+AccuracySec=30s
+Persistent=false
+Unit=sc-1forcr-license-guard.service
+
+[Install]
+WantedBy=timers.target

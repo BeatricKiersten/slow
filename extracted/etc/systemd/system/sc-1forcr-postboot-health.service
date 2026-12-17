@@ -1,0 +1,12 @@
+[Unit]
+Description=SC 1FORCR conservative post-boot health recovery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-postboot-health
+TimeoutStartSec=120
+Nice=5
+NoNewPrivileges=true
+PrivateTmp=true

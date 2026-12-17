@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+for env_file in /etc/sc-1forcr.env /opt/sc-1forcr/.env; do
+  if [[ -f "${env_file}" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${env_file}" >/dev/null 2>&1 || true
+    set +a
+  fi
+done
+
+mode="${1:-list}"
+db_path="${DB_PATH:-/usr/sbin/potatonc/potato.db}"
+dropbear_port="$(echo "${DROPBEAR_PORT:-109}" | tr -cd '0-9')"
+dropbear_alt_port="$(echo "${DROPBEAR_ALT_PORT:-143}" | tr -cd '0-9')"
+lookback_h="$(echo "${SSH_HC_AUTH_LOOKBACK_HOURS:-24}" | tr -cd '0-9')"
+log_max="$(echo "${DROPBEAR_LOG_MAX_LINES:-12000}" | tr -cd '0-9')"
+state_dir="${SSH_LIVE_STATE_DIR:-/run/sc-1forcr}"
+state_file="${SSH_LIVE_STATE_FILE:-${state_dir}/ssh-live.map}"
+schema_file="${SSH_LIVE_SCHEMA_FILE:-${state_dir}/ssh-live.schema}"
+lock_file="${state_dir}/ssh-live.lock"
+tracker_schema="2"
+
+[[ -z "${dropbear_port}" ]] && dropbear_port="109"
+[[ -z "${dropbear_alt_port}" ]] && dropbear_alt_port="143"
+[[ -z "${lookback_h}" || "${lookback_h}" -lt 1 || "${lookback_h}" -gt 168 ]] && lookback_h="24"
+[[ -z "${log_max}" || "${log_max}" -lt 2000 || "${log_max}" -gt 80000 ]] && log_max="12000"
+
+mkdir -p "${state_dir}" >/dev/null 2>&1 || exit 0
+chmod 700 "${state_dir}" >/dev/null 2>&1 || true
+exec 9>"${lock_file}"
+if command -v flock >/dev/null 2>&1; then
+  flock -w 5 9 >/dev/null 2>&1 || exit 0
+fi
+
+stored_schema="$(tr -d '[:space:]' 2>/dev/null < "${schema_file}" || true)"
+if [[ "${stored_schema}" != "${tracker_schema}" ]]; then
+  # Versi lama dapat meninggalkan state kosong karena regex AWK tidak cocok.
+  # Paksa recovery journal penuh satu kali setelah tracker diperbarui.
+  rm -f -- "${state_file}" >/dev/null 2>&1 || true
+  schema_tmp="${schema_file}.$$"
+  printf '%s\n' "${tracker_schema}" > "${schema_tmp}"
+  chmod 600 "${schema_tmp}" >/dev/null 2>&1 || true
+  mv -f "${schema_tmp}" "${schema_file}" >/dev/null 2>&1 || true
+fi
+
+tmp_dir="$(mktemp -d "${state_dir}/ssh-live.XXXXXX")" || exit 0
+trap 'rm -rf -- "${tmp_dir}"' EXIT
+active_raw="${tmp_dir}/active.raw"
+active_ports="${tmp_dir}/active.ports"
+direct_pids="${tmp_dir}/direct.pids"
+events_raw="${tmp_dir}/events.raw"
+events="${tmp_dir}/events"
+old_map="${tmp_dir}/old.map"
+new_map="${tmp_dir}/new.map"
+session_rows="${tmp_dir}/sessions"
+db_users="${tmp_dir}/db-users"
+: > "${active_raw}"
+: > "${direct_pids}"
+: > "${events}"
+: > "${session_rows}"
+
+# Snapshot socket adalah sumber kebenaran. State hanya menyimpan hubungan
+# port lokal Dropbear -> PID -> username agar sesi lama tidak bergantung pada
+# umur baris journal lagi.
+{
+  if [[ "${mode}" == "refresh-snapshot" ]]; then
+    # Snapshot baru dari pemanggil, hanya untuk siklus ini; tidak memakai cache.
+    cat
+  else
+    ss -Htnp state established 2>/dev/null
+  fi
+} | awk -v p1="${dropbear_port}" -v p2="${dropbear_alt_port}" '
+  function port_of(v,   s,n,a,p) {
+    s=v; gsub(/^\[/, "", s); gsub(/\]$/, "", s);
+    n=split(s, a, ":"); p=a[n];
+    return (p ~ /^[0-9]+$/ && p+0>=1 && p+0<=65535 ? p : "");
+  }
+  function first_pid(line,   m) {
+    if (match(line, /pid=[0-9]+/)) {
+      m=substr(line, RSTART+4, RLENGTH-4);
+      if (m ~ /^[0-9]+$/) return m;
+    }
+    return "";
+  }
+  {
+    l=$3; r=$4;
+    if (port_of(l)=="" || port_of(r)=="") { l=$4; r=$5; }
+    lp=port_of(l); rp=port_of(r); pid=first_pid($0);
+    if (lp==p1 || lp==p2) {
+      if (rp!="") print "D|" rp "|" pid;
+    } else if (rp==p1 || rp==p2) {
+      if (lp!="") print "D|" lp "|";
+    }
+    if (lp=="22" && pid!="") print "S|" pid;
+  }
+' > "${active_raw}" || true
+
+# Untuk satu koneksi loopback, ss biasanya menampilkan kedua endpoint. Pilih
+# baris yang membawa PID Dropbear dan gunakan baris tanpa PID hanya sebagai fallback.
+awk -F'|' '
+  $1=="D" && $2 ~ /^[0-9]+$/ {
+    if (!($2 in pid) || (pid[$2]=="" && $3!="")) pid[$2]=$3;
+  }
+  END { for (p in pid) print p "|" pid[p]; }
+' "${active_raw}" > "${active_ports}" || true
+awk -F'|' '$1=="S" && $2 ~ /^[0-9]+$/ { direct[$2]=1 } END { for (p in direct) print p }' \
+  "${active_raw}" > "${direct_pids}" || true
+
+if [[ -f "${state_file}" ]]; then
+  cp -f "${state_file}" "${old_map}" 2>/dev/null || : > "${old_map}"
+else
+  : > "${old_map}"
+fi
+
+now_ts="$(date +%s 2>/dev/null || echo 0)"
+last_scan="$(stat -c %Y "${state_file}" 2>/dev/null || echo 0)"
+[[ "${now_ts}" =~ ^[0-9]+$ ]] || now_ts=0
+[[ "${last_scan}" =~ ^[0-9]+$ ]] || last_scan=0
+if [[ "${last_scan}" -gt 0 && "${now_ts}" -ge "${last_scan}" ]]; then
+  scan_minutes=$(( (now_ts - last_scan + 119) / 60 ))
+  (( scan_minutes < 2 )) && scan_minutes=2
+  (( scan_minutes > lookback_h * 60 )) && scan_minutes=$(( lookback_h * 60 ))
+else
+  scan_minutes=$(( lookback_h * 60 ))
+fi
+
+# --grep mengurangi I/O saat VPS ramai percobaan login. Fallback disediakan
+# untuk systemd lama yang belum mendukung opsi tersebut.
+if ! journalctl -u dropbear --since "-${scan_minutes} min" -n "${log_max}" \
+  --grep='auth succeeded for|Exit \(|Exit before auth:' -o short-unix --no-pager \
+  > "${events_raw}" 2>/dev/null; then
+  journalctl -u dropbear --since "-${scan_minutes} min" -n "${log_max}" \
+    -o short-unix --no-pager > "${events_raw}" 2>/dev/null || true
+fi
+
+awk '
+  function get_pid(line,   p) {
+    if (match(line, /\[[0-9]+\]/)) {
+      p=substr(line, RSTART+1, RLENGTH-2);
+      if (p ~ /^[0-9]+$/) return p;
+    }
+    return "";
+  }
+  /auth succeeded for / {
+    u=$0;
+    sub(/^.*auth succeeded for /, "", u);
+    sub(/^'"'"'/, "", u); sub(/^"/, "", u);
+    sub(/'"'"'.*/, "", u); sub(/".*/, "", u);
+    sub(/[[:space:]].*$/, "", u);
+    u=tolower(u);
+    if (u !~ /^[a-z0-9._-]+$/ || u=="root" || u=="priv" || u=="net" || u=="unknown") next;
+    src=$0; sub(/^.* from /, "", src); gsub(/[[:space:]]+$/, "", src);
+    port=src; sub(/^.*:/, "", port); sub(/[^0-9].*$/, "", port);
+    if (port ~ /^[0-9]+$/ && port+0>=1 && port+0<=65535) print "A|" port "|" get_pid($0) "|" u;
+    next;
+  }
+  /Exit \(|Exit before auth:/ {
+    pid=get_pid($0);
+    if (pid!="") print "X||" pid "|";
+  }
+' "${events_raw}" > "${events}" || true
+
+awk -F'|' '
+  FILENAME==ARGV[1] {
+    if ($1 ~ /^[0-9]+$/) active_pid[$1]=$2;
+    next;
+  }
+  FILENAME==ARGV[2] {
+    port=$1; pid=$2; user=tolower($3);
+    if (!(port in active_pid) || user !~ /^[a-z0-9._-]+$/) next;
+    ap=active_pid[port];
+    if (ap!="" && (pid=="" || pid!=ap)) next;
+    state_pid[port]=pid; state_user[port]=user;
+    next;
+  }
+  FILENAME==ARGV[3] {
+    action=$1; port=$2; pid=$3; user=tolower($4);
+    if (action=="X" && pid!="") {
+      for (p in state_pid) if (state_pid[p]==pid) {
+        delete state_pid[p]; delete state_user[p];
+      }
+      next;
+    }
+    if (action!="A" || !(port in active_pid) || user !~ /^[a-z0-9._-]+$/) next;
+    ap=active_pid[port];
+    if (ap!="" && pid!="" && ap!=pid) next;
+    state_pid[port]=(pid!="" ? pid : ap); state_user[port]=user;
+  }
+  END {
+    for (port in state_user) {
+      if (!(port in active_pid)) continue;
+      ap=active_pid[port]; sp=state_pid[port];
+      if (ap!="" && sp!="" && ap!=sp) continue;
+      print port "|" sp "|" state_user[port];
+    }
+  }
+' "${active_ports}" "${old_map}" "${events}" | sort -t'|' -k1,1n > "${new_map}" || true
+
+chmod 600 "${new_map}" >/dev/null 2>&1 || true
+mv -f "${new_map}" "${state_file}" >/dev/null 2>&1 || true
+
+# Dropbear/HTTP-Custom: satu port loopback aktif adalah satu sesi nyata.
+awk -F'|' '$1 ~ /^[0-9]+$/ && $3 ~ /^[a-z0-9._-]+$/ { print $3 "|dropbear:" $1 }' \
+  "${state_file}" >> "${session_rows}" 2>/dev/null || true
+
+# OpenSSH langsung bisa dipetakan tanpa journal melalui process title sshd.
+if [[ -s "${direct_pids}" ]]; then
+  pid_csv="$(sort -u "${direct_pids}" | paste -sd, -)"
+  if [[ -n "${pid_csv}" ]]; then
+    ps -o pid=,args= -p "${pid_csv}" 2>/dev/null | awk '
+      {
+        pid=$1; $1=""; sub(/^[[:space:]]+/, "", $0);
+        if ($0 !~ /^sshd:/ || $0 ~ /\[(priv|preauth|listener)\]/) next;
+        u=$0; sub(/^sshd:[[:space:]]*/, "", u); sub(/[[:space:]].*$/, "", u);
+        sub(/@.*$/, "", u); sub(/\[.*$/, "", u); u=tolower(u);
+        if (u ~ /^[a-z0-9._-]+$/ && u!="root" && u!="priv" && u!="net" && u!="unknown")
+          print u "|sshd:" pid;
+      }
+    ' >> "${session_rows}" || true
+  fi
+fi
+
+# Jika DB tersedia, jangan laporkan user sistem yang bukan akun autoscript.
+if command -v sqlite3 >/dev/null 2>&1 && [[ -f "${db_path}" ]]; then
+  sqlite3 "${db_path}" "SELECT DISTINCT LOWER(username) FROM account_sshs WHERE TRIM(COALESCE(username,''))<>'';" \
+    > "${db_users}" 2>/dev/null || true
+fi
+if [[ -s "${db_users}" ]]; then
+  awk -F'|' 'NR==FNR { allow[tolower($1)]=1; next } (tolower($1) in allow) { print }' \
+    "${db_users}" "${session_rows}" | sort -u > "${session_rows}.filtered" || true
+  mv -f "${session_rows}.filtered" "${session_rows}" >/dev/null 2>&1 || true
+fi
+
+case "${mode}" in
+  raw)
+    cat "${state_file}" 2>/dev/null || true
+    ;;
+  refresh|refresh-snapshot)
+    ;;
+  *)
+    sort -u "${session_rows}" 2>/dev/null | awk -F'|' '
+      $1 ~ /^[a-z0-9._-]+$/ { sessions[$2]=1; user_of[$2]=$1 }
+      END {
+        for (key in sessions) count[user_of[key]]++;
+        for (u in count) printf "%s(%d)\n", u, count[u];
+      }
+    ' | sort
+    ;;
+esac

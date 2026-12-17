@@ -1,0 +1,2 @@
+dns_cloudflare_email = ${cf_email}
+dns_cloudflare_api_key = ${cf_key}

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Jalankan sebagai root."
+  exit 1
+fi
+
+read -r -p "Yakin uninstall SC 1FORCR? [y/N]: " ans
+if [[ "${ans:-}" != "y" && "${ans:-}" != "Y" ]]; then
+  echo "Batal uninstall."
+  exit 0
+fi
+
+systemctl stop sc-1forcr-api >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-api >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-sshws >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-sshws >/dev/null 2>&1 || true
+systemctl disable --now sc-1forcr-xray-payload-shim >/dev/null 2>&1 || true
+systemctl stop haproxy >/dev/null 2>&1 || true
+systemctl disable haproxy >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-iplimit.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-iplimit.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-iplimit.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-iplimit.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-autoreboot.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-autoreboot.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-autoreboot.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-autoreboot.service >/dev/null 2>&1 || true
+systemctl disable --now sc-1forcr-postboot-health.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-postboot-health.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-autobackup.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-autobackup.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-autobackup.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-autobackup.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-online-notify.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-online-notify.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-online-notify.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-online-notify.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-pull-update.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-pull-update.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-pull-update.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-pull-update.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-pull-summary-update.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-pull-summary-update.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-pull-summary-update.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-pull-summary-update.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-god-update.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-god-update.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-god-update.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-god-update.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-capacity-tune.timer >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-capacity-tune.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-capacity-tune.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-capacity-tune.service >/dev/null 2>&1 || true
+systemctl disable --now sc-1forcr-dns-guard.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-dns-guard.service >/dev/null 2>&1 || true
+systemctl disable --now sc-1forcr-cert-sync.timer >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-cert-sync.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-udp-bootfix.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-udp-bootfix.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-udpcustom >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-udpcustom >/dev/null 2>&1 || true
+systemctl stop udp-custom >/dev/null 2>&1 || true
+systemctl disable udp-custom >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-udpgw@7300.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-udpgw@7300.service >/dev/null 2>&1 || true
+systemctl stop sc-1forcr-udpgw@7200.service >/dev/null 2>&1 || true
+systemctl disable sc-1forcr-udpgw@7200.service >/dev/null 2>&1 || true
+systemctl disable --now sc-1forcr-udpgw-alias.service sc-1forcr-udpgw-drain.timer >/dev/null 2>&1 || true
+# Database Bot Panel (saldo pembeli) sengaja tidak dihapus: install ulang
+# memakainya lagi. Lokasinya /var/lib/private/sc-1forcr-botpanel.
+systemctl disable --now sc-1forcr-botpanel.service >/dev/null 2>&1 || true
+/usr/local/sbin/sc-1forcr-udpgw-alias clear >/dev/null 2>&1 || true
+/usr/local/sbin/sc-1forcr-extra-ports clear >/dev/null 2>&1 || true
+# Kunci SlowDNS (/etc/sc-1forcr/slowdns) sengaja disimpan: install ulang memakai
+# pubkey yang sama, jadi pengguna tidak perlu mengganti pubkey.
+/usr/local/sbin/sc-1forcr-slowdns clear >/dev/null 2>&1 || true
+/usr/local/sbin/sc-1forcr-tunnel-guard clear >/dev/null 2>&1 || true
+rm -f /etc/ssh/sshd_config.d/00-sc-1forcr.conf
+rm -f /etc/systemd/system/dropbear.service.d/40-sc-1forcr-tunnel-group.conf /etc/systemd/system/zivpn.service.d/40-sc-1forcr-tunnel-group.conf /etc/systemd/system/sc-1forcr-udpcustom.service.d/40-sc-1forcr-tunnel-group.conf
+systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
+if command -v netfilter-persistent >/dev/null 2>&1; then
+  netfilter-persistent save >/dev/null 2>&1 || true
+elif command -v iptables-save >/dev/null 2>&1 && [[ -d /etc/iptables ]]; then
+  iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+fi
+rm -f /etc/systemd/system/sc-1forcr-api.service
+rm -f /etc/systemd/system/sc-1forcr-botpanel.service
+rm -f /etc/systemd/system/sc-1forcr-sshws.service
+rm -f /etc/systemd/system/sc-1forcr-xray-payload-shim.service
+rm -f /etc/systemd/system/sc-1forcr-iplimit.service
+rm -f /etc/systemd/system/sc-1forcr-iplimit.timer
+rm -f /etc/systemd/system/sc-1forcr-autoreboot.service
+rm -f /etc/systemd/system/sc-1forcr-autoreboot.timer
+rm -f /etc/systemd/system/sc-1forcr-postboot-health.service
+rm -f /etc/systemd/system/sc-1forcr-postboot-health.timer
+rm -f /etc/systemd/system/sc-1forcr-autobackup.service
+rm -f /etc/systemd/system/sc-1forcr-autobackup.timer
+rm -f /etc/systemd/system/sc-1forcr-online-notify.service
+rm -f /etc/systemd/system/sc-1forcr-online-notify.timer
+rm -f /etc/systemd/system/sc-1forcr-pull-update.service
+rm -f /etc/systemd/system/sc-1forcr-pull-update.timer
+rm -f /etc/systemd/system/sc-1forcr-pull-summary-update.service
+rm -f /etc/systemd/system/sc-1forcr-pull-summary-update.timer
+rm -f /etc/systemd/system/sc-1forcr-god-update.service
+rm -f /etc/systemd/system/sc-1forcr-god-update.timer
+rm -f /etc/systemd/system/sc-1forcr-capacity-tune.service
+rm -f /etc/systemd/system/sc-1forcr-capacity-tune.timer
+rm -f /etc/systemd/system/sc-1forcr-dns-guard.service
+rm -f /etc/systemd/system/sc-1forcr-dns-guard.timer
+rm -f /etc/systemd/system/sc-1forcr-cert-sync.service
+rm -f /etc/systemd/system/sc-1forcr-cert-sync.timer
+rm -f /etc/systemd/system/sc-1forcr-udp-bootfix.service
+rm -f /etc/systemd/system/sc-1forcr-udpcustom.service
+rm -f /etc/systemd/system/sc-1forcr-udpgw@.service
+rm -f /etc/systemd/system/sc-1forcr-udpgw-alias.service
+rm -f /etc/systemd/system/sc-1forcr-udpgw-drain.service
+rm -f /etc/systemd/system/sc-1forcr-udpgw-drain.timer
+rm -f /etc/systemd/system/sc-1forcr-sshws.service.d/30-udpgw-alias.conf
+rm -f /etc/systemd/system/potato-compat-api.service
+systemctl daemon-reload
+
+rm -rf /opt/sc-1forcr
+rm -rf /opt/potato-compat
+rm -f /etc/sc-1forcr.env
+rm -f /etc/potato-compat.env
+rm -f /usr/local/sbin/menu-sc-1forcr
+rm -f /usr/local/sbin/menu-potato
+rm -f /usr/local/sbin/menu
+rm -f /usr/local/sbin/update
+rm -f /usr/local/sbin/lanjut-install
+rm -f /usr/local/sbin/uninstall-sc-1forcr
+rm -f /usr/local/sbin/uninstall-potato-compat
+rm -f /usr/local/sbin/sc-1forcr-safe-reboot
+rm -f /usr/local/sbin/sc-1forcr-postboot-health
+rm -f /usr/local/sbin/sc-1forcr-auto-backup
+rm -f /usr/local/sbin/sc-1forcr-restore-backup
+rm -f /usr/local/sbin/sc-1forcr-online-notify
+rm -f /usr/local/sbin/sc-1forcr-pull-update
+rm -f /usr/local/sbin/sc-1forcr-pull-summary-update
+rm -f /usr/local/sbin/sc-1forcr-god-update
+rm -f /usr/local/sbin/sc-1forcr-udpgw-alias
+rm -f /usr/local/sbin/sc-1forcr-udpgw-drain
+rm -f /usr/local/sbin/sc-1forcr-capacity-tune
+rm -f /usr/local/sbin/sc-1forcr-dns-guard
+rm -f /usr/local/sbin/sc-1forcr-udp-bootfix
+rm -f /usr/local/sbin/sc-1forcr-udp-firewall
+rm -f /usr/local/sbin/sc-1forcr-extra-ports
+rm -f /usr/local/sbin/sc-1forcr-slowdns
+rm -f /usr/local/sbin/sc-1forcr-tunnel-guard
+rm -f /usr/local/sbin/sc-1forcr-cert-sync
+rm -f /etc/letsencrypt/renewal-hooks/deploy/sc-1forcr-haproxy
+rm -f /etc/profile.d/sc-1forcr-auto-menu.sh
+
+echo "Uninstall SC 1FORCR selesai."
+echo "Catatan: layanan inti (ssh/nginx/xray/zivpn) tidak dihapus otomatis."

@@ -1,0 +1,13 @@
+[Unit]
+Description=SC 1FORCR Mandatory God Mode Update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+Environment=XDG_CACHE_HOME=/root/.cache
+Environment=GOCACHE=/root/.cache/go-build
+ExecStart=/usr/local/sbin/sc-1forcr-god-update
+NoNewPrivileges=true
+PrivateTmp=true

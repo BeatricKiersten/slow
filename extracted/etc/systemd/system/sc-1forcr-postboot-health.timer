@@ -1,0 +1,13 @@
+[Unit]
+Description=Check SC 1FORCR core services after boot and every ${health_interval_min} minutes
+
+[Timer]
+OnActiveSec=90s
+${repeat_line}
+AccuracySec=10s
+RandomizedDelaySec=15s
+Persistent=false
+Unit=sc-1forcr-postboot-health.service
+
+[Install]
+WantedBy=timers.target

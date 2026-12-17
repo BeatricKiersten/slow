@@ -1,0 +1,8 @@
+LICENSE_STATUS=${status}
+LICENSE_MESSAGE=${msg}
+LICENSE_BOUND_IP=${bound_ip}
+LICENSE_EXPIRES_AT=${expires}
+LICENSE_DISTRIBUTION=${distribution}
+LICENSE_CLIENT_NAME=${client_name}
+LICENSE_KEY_HASH=${key_hash}
+LICENSE_CHECK_AT=$(date '+%F %T')

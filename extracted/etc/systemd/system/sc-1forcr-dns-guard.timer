@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic SC 1FORCR DNS Resolver Check
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=${DNS_GUARD_INTERVAL_MINUTES}min
+AccuracySec=1min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=sc-1forcr-dns-guard.service
+
+[Install]
+WantedBy=timers.target

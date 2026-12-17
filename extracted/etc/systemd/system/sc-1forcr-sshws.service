@@ -1,0 +1,20 @@
+[Unit]
+Description=SC 1FORCR SSH WebSocket Bridge
+After=network.target ssh.service dropbear.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+EnvironmentFile=${APP_DIR}/.env
+ExecStart=${APP_DIR}/bin/ssh-mux
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+TasksMax=4096
+LimitNOFILE=${NGINX_SERVICE_LIMIT_NOFILE}
+MemoryMax=${SSHWS_SERVICE_MEMORY_MAX}
+
+[Install]
+WantedBy=multi-user.target

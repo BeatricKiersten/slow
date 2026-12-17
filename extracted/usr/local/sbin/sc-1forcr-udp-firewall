@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Binary backend dapat memasang ACCEPT lagi saat restart. Hanya rapatkan run
+# pertama rule ACCEPT polos yang identik dan bersebelahan. Menghapus menurut
+# spesifikasi selalu menghapus salinan pertama: aman bila salinan berikutnya
+# tepat di belakangnya. Duplikat yang diselingi gate/DROP/rule lain dibiarkan,
+# supaya posisi efektif ACCEPT tidak bergeser melewati aturan keamanan.
+[[ "${1:-cleanup}" == "cleanup" ]] || exit 2
+(( $# == 0 )) || shift
+if ! command -v iptables >/dev/null 2>&1 && ! command -v ip6tables >/dev/null 2>&1; then
+  exit 0
+fi
+umask 077
+state_dir="${UDP_FIREWALL_STATE_DIR:-/run/sc-1forcr}"
+mkdir -p "${state_dir}" || exit 0
+exec 9>"${state_dir}/udp-firewall.lock"
+command -v flock >/dev/null 2>&1 || exit 0
+flock -n 9 || exit 0
+
+declare -A ports=()
+add_port() {
+  local p="${1##*:}"
+  [[ "${p}" =~ ^[0-9]{1,5}$ ]] || return 0
+  p=$((10#${p}))
+  if (( p >= 1 && p <= 65535 )); then ports[${p}]=1; fi
+}
+if (( $# )); then
+  for p in "$@"; do add_port "${p}"; done
+else
+  # Hanya port listen milik backend SC. Tidak menyentuh NAT maupun port lain.
+  zivpn_port="${ZIVPN_LISTEN_PORT:-5667}"
+  udpcustom_port="${UDPCUSTOM_LISTEN_PORT:-5667}"
+  while IFS='=' read -r key value; do
+    value="${value//\"/}"; value="${value//\'/}"
+    case "${key}" in
+      ZIVPN_LISTEN_PORT) zivpn_port="${value}" ;;
+      UDPCUSTOM_LISTEN_PORT) udpcustom_port="${value}" ;;
+    esac
+  done < <(cat "${SC_ENV_FILE:-/etc/sc-1forcr.env}" 2>/dev/null || true)
+  if command -v jq >/dev/null 2>&1; then
+    if [[ -r /etc/zivpn/config.json ]]; then
+      zivpn_port="$(jq -r '.listen // empty' /etc/zivpn/config.json 2>/dev/null || true)"
+    fi
+    if [[ -r /root/udp/config.json ]]; then
+      udpcustom_port="$(jq -r '.listen // empty' /root/udp/config.json 2>/dev/null || true)"
+    fi
+  fi
+  add_port "${zivpn_port}"
+  add_port "${udpcustom_port}"
+fi
+
+first_run_has_duplicate() {
+  local line seen=0
+  while IFS= read -r line; do
+    if [[ "${line}" == "${spec}" ]]; then
+      if (( seen )); then return 0; fi
+      seen=1
+    elif (( seen )); then
+      return 1
+    fi
+  done <<< "${snapshot}"
+  return 1
+}
+
+changed=0
+for fw in iptables ip6tables; do
+  command -v "${fw}" >/dev/null 2>&1 || continue
+  snapshot="$("${fw}" -w 2 -S INPUT 2>/dev/null)" || continue
+  for p in "${!ports[@]}"; do
+    spec="-A INPUT -p udp -m udp --dport ${p} -j ACCEPT"
+    while (( changed < 32 )) && first_run_has_duplicate; do
+      "${fw}" -w 2 -D INPUT -p udp -m udp --dport "${p}" -j ACCEPT >/dev/null 2>&1 || break
+      changed=$((changed + 1))
+      # Baca ulang setelah setiap penghapusan; jika chain berubah atau gagal
+      # dibaca, hentikan. Tidak pernah menghapus lewat nomor baris atau flush.
+      if ! snapshot="$("${fw}" -w 2 -S INPUT 2>/dev/null)"; then
+        snapshot=""
+        break
+      fi
+    done
+  done
+done
+if (( changed )) && command -v netfilter-persistent >/dev/null 2>&1; then
+  netfilter-persistent save >/dev/null 2>&1 || true
+fi
+exit 0

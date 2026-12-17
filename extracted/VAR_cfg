@@ -1,0 +1,10 @@
+{
+  "listen": "${listen}",
+  "cert": "${cert}",
+  "key": "${key}",
+  "obfs": "zivpn",
+  "auth": {
+    "mode": "passwords",
+    "config": []
+  }
+}

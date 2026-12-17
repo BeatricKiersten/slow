@@ -1,0 +1,9 @@
+[Unit]
+Description=SC 1FORCR UDPGW legacy process drain
+After=sc-1forcr-udpgw-alias.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-udpgw-drain
+NoNewPrivileges=true
+PrivateTmp=true

@@ -1,0 +1,21 @@
+[Unit]
+Description=Check mandatory SC 1FORCR God Mode update every ${god_interval} minutes
+
+[Timer]
+# Sengaja disederhanakan dan disamakan bentuknya dengan timer lain yang
+# terbukti jalan stabil (mis. sc-1forcr-udpgw-drain). Versi lama menumpuk
+# OnBootSec + OnActiveSec + OnUnitInactiveSec sekaligus DITAMBAH
+# Persistent=true, dan di lapangan ditemukan timer ini berhenti memicu
+# selama berhari-hari: LastTrigger mandek mengikuti file stamp persisten
+# di /var/lib/systemd/timers, padahal semua timer SC lain normal.
+# Persistent hanya punya arti terdokumentasi untuk OnCalendar, bukan untuk
+# timer monotonic seperti ini.
+OnBootSec=2m
+OnUnitInactiveSec=${god_interval}min
+AccuracySec=20s
+RandomizedDelaySec=5s
+Persistent=false
+Unit=sc-1forcr-god-update.service
+
+[Install]
+WantedBy=timers.target

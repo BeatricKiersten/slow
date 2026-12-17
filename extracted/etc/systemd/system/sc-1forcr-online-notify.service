@@ -1,0 +1,16 @@
+[Unit]
+Description=SC 1FORCR Online Account Notify
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-1forcr-online-notify
+# Oneshot yang menggantung tidak pernah "inactive", sehingga OnUnitInactiveSec
+# tidak pernah terpicu lagi dan notif diam selamanya. Batasi durasinya.
+TimeoutStartSec=10min
+Nice=10
+CPUQuota=50%
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true

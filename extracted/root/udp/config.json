@@ -1,0 +1,11 @@
+{
+  "listen": ":${UDPCUSTOM_LISTEN_PORT}",
+  "stream_buffer": 33554432,
+  "receive_buffer": 83886080,
+  "auth": {
+    "mode": "passwords",
+    "config": [
+      "${UDPCUSTOM_DEFAULT_USER}"
+    ]
+  }
+}
