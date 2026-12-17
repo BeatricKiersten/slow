@@ -170,6 +170,8 @@ Perbedaan encode/decode (inti pertanyaan):
 
 Artinya: benar, basisnya dnstt; yang berubah terutama lapisan transport/encoding (diperluas, bukan diganti) plus fitur operasional.
 
+**Hasil akhir: rebuild 1:1 berhasil.** Dengan upstream + patch + app public key (32 byte, diekstrak dari binary server) + Go 1.27.3 dan build ID yang sama, binary hasil build **identik byte-for-byte** dengan `payload/dnstt-server` (SHA-256 `092db559...514371`). Resep lengkap ada di `REBUILD.md`. Ini membuktikan binary server tidak berisi kode tersembunyi di luar dnstt + patch vendor.
+
 ## 13. Lampiran - cara reproduksi
 
 ```bash
